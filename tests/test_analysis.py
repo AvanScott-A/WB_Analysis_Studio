@@ -16,15 +16,107 @@ from PIL import Image
 import tifffile
 
 from app import app, path_for
-from band_profile import band_rectangles, hybrid_row, tighten_vertical_bounds
+from band_profile import band_rectangles, band_signal_center, hybrid_row, standardize_band_rectangles, tighten_vertical_bounds
 from expression_tests import inference
 from exports import charts
 from prism_bridge import PRISM_XML, open_prism, prism_project, run_desktop_job
+from quant import is_reference_name, resolve_proteins
 
 
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
+
+    def test_automatic_rectangles_use_middle_area_template_and_mark_signal_conflicts(self):
+        dimensions = [(20,10), (22,8), (18,11), (40,18), (8,5)]
+        bands = [dict(x=i*64+5, y=24, width=w, height=h, mask_label=i+1)
+                 for i,(w,h) in enumerate(dimensions)]
+        before = [b.copy() for b in bands]
+        standardize_band_rectangles(bands, 320, 60, single_row=True)
+        self.assertEqual([(b["width"],b["height"]) for b in bands], [(18,11)]*5)
+        self.assertEqual([b["rectangle_review"] for b in bands], [True,True,False,True,False])
+        for old, new in zip(before,bands):
+            self.assertEqual(new["mask_label"],old["mask_label"])
+            self.assertEqual(new["detected_rect"],{key:old[key] for key in ("x","y","width","height")})
+            for start,size in (("x","width"),("y","height")):
+                self.assertLessEqual(abs(2*new[start]+new[size]-2*old[start]-old[size]), 1)
+        close = [dict(x=2,y=4,width=20,height=8), dict(x=23,y=4,width=12,height=8), dict(x=36,y=4,width=20,height=8)]
+        standardize_band_rectangles(close, 70, 20, single_row=True)
+        self.assertEqual([(b["width"],b["height"]) for b in close],[(20,8)]*3)
+        self.assertTrue(close[1]["rectangle_review"])
+        offset = [dict(x=0,y=4,width=20,height=8), dict(x=22,y=4,width=10,height=8), dict(x=41,y=4,width=20,height=8)]
+        standardize_band_rectangles(offset, 66, 20, single_row=True)
+        self.assertEqual([(b["width"],b["height"]) for b in offset],[(20,8)]*3)
+        self.assertEqual(offset[1]["x"],17)
+        self.assertTrue(offset[1]["rectangle_review"])
+        different_shapes = [dict(x=5,y=3,width=26,height=10), dict(x=42,y=3,width=18,height=17)]
+        standardize_band_rectangles(different_shapes, 80, 24, single_row=True)
+        self.assertEqual([(b["width"],b["height"]) for b in different_shapes],[(26,10)]*2)
+        self.assertTrue(different_shapes[1]["rectangle_review"])
+        scan_edge = [dict(x=3,y=0,width=12,height=4), dict(x=25,y=6,width=12,height=12), dict(x=45,y=6,width=12,height=12)]
+        standardize_band_rectangles(scan_edge, 60, 32, single_row=True, top=-6)
+        self.assertEqual((scan_edge[0]["y"],scan_edge[0]["height"]),(-4,12))
+
+    def test_band_center_uses_local_signal_in_each_polarity(self):
+        y,x=np.mgrid[:48,:100]+.5
+        spot=100*np.exp(-((x-27.5)/5)**2-((y-18.5)/2.5)**2)
+        neighbor=150*np.exp(-((x-43.5)/2)**2-((y-18.5)/2)**2)
+        raw=np.round(90+.18*x+spot+neighbor).astype(np.uint16)
+        biased=dict(x=24,y=17,width=17,height=10)
+        flat=dict(x=60,y=10,width=15,height=12)
+        for pixels,polarity in ((raw,"light"),(255-raw,"dark")):
+            with self.subTest(polarity=polarity):
+                doc,_=self.document(pixels,correction="global")
+                doc["settings"]["polarity"]=polarity
+                response=self.post("/api/band-centers",dict(id=doc["id"],settings=doc["settings"],rectangles=[biased,flat]))
+                self.assertEqual(response.status_code,200)
+                center,weak=response.json["centers"]
+                self.assertAlmostEqual(center["x"],27.5,delta=1)
+                self.assertAlmostEqual(center["y"],18.5,delta=1)
+                self.assertIsNone(weak)
+        bands=[{**biased,"signal_center":center},dict(x=52,y=21,width=12,height=8),dict(x=75,y=21,width=12,height=8)]
+        standardize_band_rectangles(bands,100,48,single_row=True)
+        self.assertEqual((bands[0]["width"],bands[0]["height"]),(12,8))
+        self.assertAlmostEqual(bands[0]["x"]+6,center["x"],delta=.5)
+        self.assertAlmostEqual(bands[0]["y"]+4,center["y"],delta=.5)
+        self.assertIsNone(band_signal_center(np.ones((48,100)),biased))
+
+    def test_reference_aliases_and_same_lane_priority(self):
+        for name in ("TUBU1", "TUBILIN 4", "ACT", "ACT1", "ACTIN5", "β-actin", "GAPDH-2", "α-tubulin.tif",
+                     "WB_TUBU1_曝光", "WB β-actin (long exposure)", "内参蛋白-01"):
+            with self.subTest(name=name):
+                self.assertTrue(is_reference_name(name))
+        for name in ("ACTN4", "Active Caspase-3", "TUBGCP2", "GAPDHS"):
+            self.assertFalse(is_reference_name(name))
+        rows = [dict(protein_name=name, image_id=image, parent_lane_id=lane) for name, image, lane in (
+            ("ZBP1", "a", "1"), ("ZBP1", "a", "2"), ("TUBILIN 4", "a", "1"), ("TUBILIN 4", "a", "2"),
+            ("ACT", "a", "1"), ("GAPDH", "b", "1"))]
+        self.assertEqual(resolve_proteins(rows, {}), ("ZBP1", "TUBILIN 4", None))
+        self.assertEqual(resolve_proteins(rows, {"reference":"act"}), ("ZBP1", "ACT", None))
+        rows.append(dict(protein_name="ACT", image_id="a", parent_lane_id="2"))
+        self.assertIn("选择内参", resolve_proteins(rows, {})[2])
+
+    def test_auto_plot_mode_includes_all_targets_and_excludes_loading_controls(self):
+        raw=np.full((32,24),1000,np.uint16)
+        for y,signal in ((4,1700),(13,1300),(20,1500),(26,1350)):
+            raw[y:y+2,5:8]=signal
+        doc,_=self.document(raw,correction="global")
+        doc["bands"][1]["protein_name"]="WB_TUBU1_曝光"
+        project=dict(images=[doc],normalization=dict(plot_mode="auto"))
+        stats=self.post("/api/measure",project).json["stats"]
+        self.assertEqual((stats["plot_mode"],stats["target"],stats["reference"]),("single","MANF","WB_TUBU1_曝光"))
+        doc["bands"] += [dict(doc["bands"][0],band_id="Band 3",protein_name="CASP3",y=20),
+                         dict(doc["bands"][1],band_id="Band 4",protein_name="ACT1",y=26)]
+        project["normalization"].update(reference="WB_TUBU1_曝光",targets=["MANF"])
+        stats=self.post("/api/measure",project).json["stats"]
+        self.assertEqual(stats["plot_mode"],"multiple")
+        self.assertEqual(stats["selected_targets"],["MANF","CASP3"])
+        self.assertEqual([(p["target"],p["reference"]) for p in stats["panels"]],
+                         [("MANF","WB_TUBU1_曝光"),("CASP3","WB_TUBU1_曝光")])
+        self.assertTrue(all(p["samples"] for p in stats["panels"]))
+        project["normalization"]["plot_mode"]="multiple"
+        stats=self.post("/api/measure",project).json["stats"]
+        self.assertEqual(stats["selected_targets"],["MANF"])
 
     def post(self, url, payload=None, file=None):
         headers = {"X-WB-Studio": "1"}
@@ -64,6 +156,19 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(bands[0]["manual_row_id"], bands[3]["manual_row_id"])
         results = {row["band_id"]: row["protein_name"] for row in restored["results"]["rows"]}
         self.assertEqual(results["Band 4"], "ZBP1")
+
+    def test_legacy_project_recovers_row_boundaries_from_ai_regions(self):
+        doc, _ = self.document(np.full((24, 36), 1000, np.uint16), correction="global")
+        target, reference = doc["bands"]
+        doc["bands"] += [{**target, "band_id":"Band 3", "x":15}, {**reference, "band_id":"Band 4", "x":15}]
+        doc["ai"] = [dict(method="hybrid", region=dict(x=2, y=y-2, width=26, height=6)) for y in (4, 13)]
+        saved = self.post("/api/project/save", {"images":[doc]})
+        opened = self.post("/api/project/open", file=(BytesIO(saved.data), "legacy-rows.wbproj"))
+        self.assertEqual(opened.status_code, 200)
+        restored = opened.json
+        self.assertEqual(len(restored["state"]["images"][0]["row_regions"]), 2)
+        self.assertEqual([(r["protein_name"], r["row_index"], r["band_label"]) for r in restored["results"]["rows"]],
+                         [("MANF",1,"Band 1"), ("MANF",1,"Band 2"), ("GAPDH",2,"Band 1"), ("GAPDH",2,"Band 2")])
 
     def test_prism_templates_keep_graph_payload_and_check_shape(self):
         def panel(target, offset):

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from math import sqrt
+import re
 from statistics import mean, stdev
 
 import numpy as np
@@ -21,6 +22,14 @@ def bounds(roi, width, height):
 
 def left_to_right(rect):
     return 2*rect["x"]+rect["width"], 2*rect["y"]+rect["height"]
+
+
+def band_rows(bands):
+    groups = defaultdict(list)
+    for band in bands:
+        groups[band.get("manual_row_id") or ""].append(band)
+    rows = [sorted(members, key=left_to_right) for members in groups.values()]
+    return sorted(rows, key=lambda row: (min(left_to_right(band)[1] for band in row), left_to_right(row[0])))
 
 
 def lane_layout(doc):
@@ -122,7 +131,10 @@ def measure(path, doc, mask_loader):
     rows = []
     lanes = {lane["lane_id"]: (index, lane)
              for index, lane in enumerate(sorted(doc["lanes"],key=left_to_right),1)}
-    for order, band in enumerate(sorted(doc["bands"],key=left_to_right),1):
+    ordered_rows = band_rows(doc["bands"])
+    ordered_bands = ((index, order, band) for index, members in enumerate(ordered_rows, 1)
+                     for order, band in enumerate(members, 1))
+    for index, order, band in ordered_bands:
         lane_order, lane = lanes[band["parent_lane_id"]]
         x, y, x2, y2 = measurement_boxes[band["band_id"]]
         region = np.s_[y:y2, x:x2]
@@ -150,6 +162,7 @@ def measure(path, doc, mask_loader):
         if inferred:
             sample = str(lane_order)
         rows.append({"lane_label":f"Lane {lane_order}", "lane_index":lane_order, "band_label":f"Band {order}",
+                     "row_index":index, "row_label":f"Row {index}" if len(ordered_rows)>1 else "",
                      "lane_name":lane.get("roi_name",""), "band_name":band.get("roi_name",""),
                      **band, "area": band["width"]*band["height"], "measured_area": int(values.size),
                      "sample_name":sample, "group_name":group, "sample_inferred":inferred,
@@ -171,55 +184,84 @@ def protein_key(row):
 
 
 def band_location(row):
-    return f'{row["image"]} / {row.get("lane_label",row["parent_lane_id"])} / {row.get("band_label",row["band_id"])}'
+    return " / ".join(filter(None, (row["image"], row.get("lane_label", row["parent_lane_id"]),
+                                   row.get("row_label"), row.get("band_label", row["band_id"]))))
 
 def pairing_record(band, status=""):
     return dict(target=band_location(band), reference="", sample=band.get("sample_name","").strip(),
                 group=band.get("group_name","").strip(), method="", status=status)
 
 
+REFERENCE_ALIAS = (r"(?:(?:alpha|beta|[αβab])?(?:tubulin|tubilin|tubu)|tub[ab]|(?:beta|β|b)?actin|actb?|"
+                   r"gapdh|vinculin|hsp90|total[\s_-]*protein|总蛋白|(?<!非)内参|loading[\s_-]*control)\d*(?:kda)?")
+REFERENCE_TOKEN = re.compile(r"(?<![a-z0-9])" + REFERENCE_ALIAS + r"(?![a-z0-9])")
+
+
 def is_reference_name(name):
-    key = "".join(char for char in name.casefold() if char.isalnum())
-    return key in {"actin","actin1","actb","bactin","betaactin","βactin","gapdh","tubulin",
-                   "αtubulin","βtubulin","totalprotein","总蛋白","内参","loadingcontrol"}
+    stem = re.sub(r"\.(?:tiff?|png|jpe?g)$", "", name.strip().casefold())
+    return bool(REFERENCE_TOKEN.search(stem))
 
 
-def resolve_proteins(rows, settings):
+def best_same_lane_reference(rows, candidates, targets):
+    """Prefer the known reference with the most unambiguous pairs on the same image."""
+    target_keys = {name.casefold() for name in targets}
+    locations = {(row["image_id"], row["parent_lane_id"]) for row in rows if protein_key(row) in target_keys}
+    counts = defaultdict(lambda: defaultdict(int))
+    for row in rows:
+        location = row["image_id"], row["parent_lane_id"]
+        if location in locations:
+            counts[protein_key(row)][location] += 1
+    scores = {name: sum(count==1 for count in counts[name.casefold()].values()) for name in candidates}
+    maximum = max(scores.values(), default=0)
+    return [name for name, score in scores.items() if score==maximum]
+
+
+def resolve_proteins(rows, settings, *, automatic_targets=None):
     proteins = {protein_key(row):row["protein_name"].strip() for row in rows if protein_key(row)}
     target = settings.get("target","").strip()
     reference = settings.get("reference","").strip()
     if not proteins:
-        return target, reference, "尚无已定量的蛋白标注。请在左侧填写本排蛋白名。"
+        return target, reference, "尚无已定量的蛋白标注。请在左侧填写对应排的蛋白名。"
     if target and target.casefold() not in proteins:
         return target, reference, f"没有已定量的「{target}」条带。请先在条带上填写蛋白名，或将目标设为自动。"
     if reference and reference.casefold() not in proteins:
         return target, reference, f"没有已定量的「{reference}」条带。请核对左侧标注，或将内参设为自动。"
     if not reference:
         remaining = [name for key,name in proteins.items() if key!=target.casefold()]
-        candidates = remaining if target and len(remaining)==1 else [name for name in remaining if is_reference_name(name)]
+        legacy_fallback = automatic_targets is None and target and len(remaining)==1
+        candidates = remaining if legacy_fallback else [name for name in remaining if is_reference_name(name)]
+        if len(candidates)>1:
+            possible_targets = [name for name in remaining if not is_reference_name(name)]
+            comparison_targets = (automatic_targets if automatic_targets is not None
+                                  else [target or min(possible_targets, key=str.casefold, default="")])
+            candidates = best_same_lane_reference(rows, candidates, comparison_targets)
+            if automatic_targets is not None:
+                candidates = sorted(candidates, key=str.casefold)[:1]
         if len(candidates)!=1:
             if len(proteins)<2:
                 return target, reference, "目前只识别到一个已标注蛋白。请标注另一排目标或内参条带。"
-            return target, reference, "请在左侧从已标注蛋白中选择内参。"
+            return target, reference, "请在表达图中从已标注蛋白中选择内参。"
         reference = candidates[0]
     if not target:
         candidates = [name for key,name in proteins.items() if key!=reference.casefold()]
+        if automatic_targets is not None:
+            candidates = [name for name in candidates if not is_reference_name(name)]
         if not candidates:
-            return target, reference, f"目前只标注了内参「{reference}」。请填写目标蛋白的本排名称。"
-        target = min(candidates,key=str.casefold)
+            return target, reference, f"目前只标注了内参「{reference}」。请填写目标条带所在排的蛋白名。"
+        target = min([name for name in candidates if not is_reference_name(name)] or candidates,key=str.casefold)
     if target.casefold()==reference.casefold():
         return target, reference, "当前目标蛋白和内参指向同一蛋白，请在左侧调整。"
     return proteins[target.casefold()],proteins[reference.casefold()],None
 
 
-def normalize(rows, settings, layouts=None, group_order=(), *, ratio_only=False):
+def normalize(rows, settings, layouts=None, group_order=(), *, ratio_only=False, automatic_targets=None):
     control = settings.get("control","").strip()
     experimental = settings.get("experimental", "").strip()
-    if control and control == experimental:
-        return dict(samples=[], groups=[], notes=["实验组与对照组必须不同。"], fold=False)
     if not rows:
         return dict(samples=[], groups=[], notes=["还没有可用于表达图的定量记录。请先完成条带定量。"], fold=False)
-    target, reference, problem = resolve_proteins(rows, settings)
+    target, reference, problem = resolve_proteins(rows, settings, automatic_targets=automatic_targets)
+    if control and control == experimental:
+        return dict(samples=[], groups=[], notes=["实验组与对照组必须不同。"], fold=False, target=target, reference=reference)
     if problem:
         pairs = [pairing_record(row, problem) for row in rows if target and protein_key(row)==target.casefold()]
         return dict(samples=[],groups=[],notes=[problem],pairings=pairs,fold=False,target=target,reference=reference)

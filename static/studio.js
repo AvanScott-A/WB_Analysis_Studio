@@ -1,4 +1,5 @@
-import {box, within, overlap, fitBox, dragBox, transformChild, union, leftToRight, splitLanes, intersection} from "./roi.js";
+import {t, tr, localize, locale, displayImageName, onLanguageChange} from "./i18n.js";
+import {box, within, overlap, fitBox, centeredBox, dragBox, transformChild, union, leftToRight, bandRows, splitLanes, intersection} from "./roi.js";
 import "./layout.js";
 
 const $ = id => document.getElementById(id);
@@ -8,7 +9,7 @@ const clone = structuredClone;
 const plotDefaults={chart_type:"points",error:"sd"};
 const defaultPlotTest="welch";
 const hexColor=/^#[0-9a-f]{6}$/i;
-const blank = () => ({images:[], groups:[], active:0, normalization:{target:"",reference:"",control:"",experimental:"",...plotDefaults,test:defaultPlotTest,cross_image:true,cross_image_position:true,automatic_roles:true}});
+const blank = () => ({images:[], groups:[], active:0, normalization:{target:"",reference:"",control:"",experimental:"",plot_mode:"auto",...plotDefaults,test:defaultPlotTest,cross_image:true,cross_image_position:true,automatic_roles:true}});
 let project = blank(), results = {rows:[], stats:{samples:[],groups:[],notes:[]}, pending:[]};
 let mode = "region", selected = [], zoom = 1, pan = {x:0,y:0}, gesture, space = false;
 let noticeTimer, calculateTimer, calculateVersion = 0, analyzing = false, busyAI = false;
@@ -16,6 +17,7 @@ let measureError=false, plotPending=false, plotError=false;
 let dirty = false, singleCanvasROI = null;
 let measureRequest, liveRequest, liveTimer;
 let defaultPlotColors=[];
+let modelAvailable;
 let previewVersion=0, previewObject;
 let maskPreview, maskPreviewTimer;
 const DEFAULT_MINIMUM=150;
@@ -26,11 +28,9 @@ const imageRect = () => ({x:0,y:0,width:doc().meta.width,height:doc().meta.heigh
 const key = r => r.band_id ? "b:"+r.band_id : "l:"+r.lane_id;
 const displayId = r => r.band_id || r.lane_id;
 function roiLabels(d) {
-    const pairs=[];
-    for (const [prefix,records] of [["Lane",d.lanes],["Band",d.bands]]) {
-        [...records].sort(leftToRight).forEach((r,i)=>pairs.push([key(r),prefix+" "+(i+1)]));
-    }
-    return new Map(pairs);
+    const labels=new Map([...d.lanes].sort(leftToRight).map((lane,i)=>[key(lane),"Lane "+(i+1)]));
+    for (const row of bandRows(d.bands)) row.bands.forEach((band,i)=>labels.set(key(band),"Band "+(i+1)));
+    return labels;
 }
 function maskRadius(band) {
     return maskPreview && maskPreview.image===doc()?.id && maskPreview.bands.has(band.band_id) ? maskPreview.radius : band.mask_radius || 0;
@@ -46,10 +46,10 @@ function syncMaskControl() {
     const slider=$("mask-radius"), hint=$("mask-adjustment-hint");
     slider.disabled=!bands.length;
     slider.value=radius;
-    $("mask-radius-value").textContent=mixed ? "混合" : (radius>0 ? "+" : "")+radius+" px";
-    const message=bands.length ? `已选 ${bands.length} 个 Mask。拖动后应用同一偏移量。`
-        : visibleMaskBands().length ? "请选择一条或多条带 AI Mask 的条带。"
-        : "当前没有 AI Mask。手动画框和仅强度补检只生成矩形。";
+    $("mask-radius-value").textContent=mixed ? t("混合") : (radius>0 ? "+" : "")+radius+" px";
+    const message=bands.length ? tr`已选 ${bands.length} 个 Mask。拖动后应用同一偏移量。`
+        : visibleMaskBands().length ? t("请选择一条或多条带 AI Mask 的条带。")
+        : t("当前没有 AI Mask。手动画框和仅强度补检只生成矩形。");
     slider.parentElement.title=message;
     hint.hidden=!$("show-mask").checked;
     hint.textContent=message;
@@ -65,23 +65,23 @@ const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll("<",
 const num = value => value == null ? "—" : Number(value).toLocaleString("en-US",{maximumFractionDigits:3});
 function notify(message,error=false) {
     clearTimeout(noticeTimer);
-    $("status").textContent=message;
+    $("status").textContent=localize(message);
     $("status").classList.toggle("error",error);
-    if (!error) noticeTimer=setTimeout(()=>$("status").textContent="就绪",7500);
+    if (!error) noticeTimer=setTimeout(()=>$("status").textContent=t("就绪"),7500);
 }
 const fail = error => notify(error.message,true);
 
-async function api(url,data) {
+async function api(url,data,signal) {
     const config = data === undefined ? {} : {method:"POST",headers:{"X-WB-Studio":"1"},body:data};
     if (data !== undefined && !(data instanceof FormData)) {
         config.headers["Content-Type"]="application/json";
         config.body=JSON.stringify(data);
     }
-    const response=await fetch(url,config);
+    const response=await fetch(url,{...config,signal});
     const json=response.headers.get("content-type")?.includes("application/json");
     if (!response.ok) {
-        const detail=json ? await response.json() : {error:"请求失败 · HTTP "+response.status};
-        const error=new Error(detail.error);
+        const detail=json ? await response.json() : {error:t("请求失败 · HTTP ")+response.status};
+        const error=new Error(localize(detail.error));
         error.code=detail.code;
         throw error;
     }
@@ -104,13 +104,14 @@ function addImage(meta) {
         settings:{channel:meta.channels[0],polarity:meta.polarity,ceiling:null,radius:DEFAULT_BACKGROUND_RADIUS,algorithm:"rolling",correction:"global"}});
     dirty=true;
     switchImage(project.images.length-1);
-    notify("已导入 "+meta.name+"。自动选择"+(meta.polarity==="dark" ? "暗条带" : "亮条带")+"，可在右侧调整。");
+    notify(tr`已导入 ${displayImageName(meta.name)}。自动选择${meta.polarity==="dark" ? t("暗条带") : t("亮条带")}，可在右侧调整。`);
 }
 
 function snapshot(d) {
     return clone({lanes:d.lanes,bands:d.bands,constrain:d.constrain,confirmed:d.confirmed,
         confirmation_source:d.confirmation_source ?? null,manual_row_id:d.manual_row_id ?? null,
-        detection_row_id:d.detection_row_id ?? null,pending_row_protein:d.pending_row_protein ?? ""});
+        detection_row_id:d.detection_row_id ?? null,pending_row_protein:d.pending_row_protein ?? "",
+        row_regions:d.row_regions ?? {}});
 }
 
 function derive(d) {
@@ -119,10 +120,17 @@ function derive(d) {
         const children=d.bands.filter(b=>b.parent_lane_id===lane.lane_id);
         if (lane.follows_band && children.length>1) lane.follows_band=false;
     }
-    d.lanes.forEach((lane,index)=>{
-        const group=d.inherited_groups?.[index];
-        if (group && lane.group_name===undefined && !laneGroup(d,lane)) lane.group_name=group;
-    });
+    const distribution=project.sample_groups;
+    if (distribution && (!distribution.length || d.lanes.length<=distribution.length)) {
+        if (!distribution.length && d.lanes.length && project.groups?.length) {
+            setSampleDistribution(balancedDistribution(d.lanes.length,project.groups));
+        } else applySampleDistribution(d,distribution);
+    } else {
+        d.lanes.forEach((lane,index)=>{
+            const group=d.inherited_groups?.[index];
+            if (group && lane.group_name===undefined && !laneGroup(d,lane)) lane.group_name=group;
+        });
+    }
     d.bands.sort(leftToRight);
     for (const l of d.lanes) l.child_band_ids=d.bands.filter(b=>b.parent_lane_id===l.lane_id).map(b=>b.band_id);
     for (const b of d.bands) {
@@ -144,16 +152,16 @@ function log(d,action,before,after) {
     d.history.push({action,time:new Date().toISOString(),changes});
 }
 
-function commit(action,before,keepConfirmation=false) {
+function commit(action,before,keepConfirmation=false,groupChange=null) {
     const d=doc();
     derive(d);
-    if (JSON.stringify(before)===JSON.stringify(snapshot(d))) return;
+    if (JSON.stringify(before)===JSON.stringify(snapshot(d)) && !groupChange) return;
     if (!keepConfirmation) {
         d.confirmed=!!d.bands.length;
         d.confirmation_source=d.confirmed ? "Manual" : null;
     }
     const after=snapshot(d);
-    d.undo.push({action,before,after});
+    d.undo.push({action,before,after,...(groupChange && {groupChange})});
     d.redo=[];
     log(d,action,before,after);
     dirty=true;
@@ -170,7 +178,13 @@ function replay(redo) {
     const change=from.pop();
     if (!change) return;
     const before=snapshot(d);
-    Object.assign(d,clone(redo ? change.after : change.before));
+    const state=clone(redo ? change.after : change.before);
+    Object.assign(d,state,{row_regions:state.row_regions ?? {}});
+    if (change.groupChange) {
+        const {before:prior,after:next}=change.groupChange;
+        const expected=redo ? prior : next;
+        if (JSON.stringify(project.sample_groups)===JSON.stringify(expected)) setSampleDistribution(redo ? next : prior);
+    }
     derive(d);
     to.push(change);
     log(d,(redo ? "恢复 · " : "撤销 · ")+change.action,before,snapshot(d));
@@ -188,6 +202,10 @@ function makeLane(rect,id,source="Manual") {
 function makeBand(rect,id,parent,source="Manual") {
     return {...box(rect),band_id:id,parent_lane_id:parent,area:rect.width*rect.height,visible:true,locked:false,
         source,protein_name:"",sample_name:"",group_name:"",reference_band_id:"",quantification_method:"rectangle",
+        ...(rect.standard_size ? {standard_size:true} : {}),
+        ...(rect.detected_rect ? {detected_rect:box(rect.detected_rect)} : {}),
+        ...(rect.signal_center ? {signal_center:rect.signal_center} : {}),
+        ...(rect.rectangle_review ? {rectangle_review:true} : {}),
         ...(rect.supporting_pixels ? {supporting_pixels:rect.supporting_pixels} : {}),
         ...(rect.mask_id ? {mask_id:rect.mask_id,mask_label:rect.mask_label} : {})};
 }
@@ -208,7 +226,6 @@ function switchImage(index) {
     maskPreviewTimer=null;
     selected=$("show-mask").checked ? visibleMaskBands().map(key) : [];
     mode=selected.length ? "select" : "region";
-    $("row-protein-override-field").hidden=true;
     $("show-lanes").checked=false;
     $("manual-draw-type").value="nested";
     if (doc()) derive(doc());
@@ -366,7 +383,7 @@ function overlays() {
         if (manualType()!=="band" && $("manual-lane-count").valueAsNumber>1) {
             layer.append(svgElement("rect",{...gesture.draft,class:"roi-border roi-draft-frame"}));
         }
-        for (const {lane,band} of manualROIs(gesture.draft)) {
+        for (const {lane,band} of manualROIs(gesture.draft).areas) {
             if (lane && !band) layer.append(svgElement("rect",{...lane,class:"roi-border roi-draft roi-lane"}));
             if (band) layer.append(svgElement("rect",{...band,class:"roi-border roi-draft roi-band"}));
         }
@@ -379,26 +396,28 @@ function paintModes() {
     $("manual-roi-settings").hidden=mode!=="manual";
     const type=manualType();
     $("manual-lane-settings").hidden=type==="band";
-    $("manual-count-label").textContent=type==="lane" ? "泳道数" : "条带数";
+    $("manual-count-label").textContent=type==="lane" ? t("泳道数") : t("条带数");
     $("manual-roi-help").textContent={
-        nested:"拖框圈住条带。数量大于 1 时，从左到右等分，每个框对应一个样品。",
-        lane:"拖一个大框，从左到右生成独立泳道。",
-        band:"横跨多个泳道拖框，每个相交的泳道内各生成一个条带。",
+        nested:t("拖框圈住条带。数量大于 1 时，从左到右等分，每个框对应一个样品。"),
+        lane:t("拖一个大框，从左到右生成独立泳道。"),
+        band:t("横跨多个泳道拖框，每个相交的泳道内各生成一个条带。"),
     }[type];
 }
 
 function draw() {
     const d=doc();
     $("empty-view").hidden=!!d;
-    $("image-info").textContent=d ? `${d.name} · ${d.meta.width} × ${d.meta.height} px · ${d.meta.bits} bit/通道 · ${d.meta.format}` : "导入单页 TIFF、PNG 或 JPEG";
-    const automatic=d?.confirmation_source==="Hybrid" ? "单排自动定量" : d?.confirmation_source==="Profile" ? "补检自动定量"
-        : d?.confirmation_source==="AI" ? "AI 自动定量" : "ROI 已确认";
+    $("image-info").textContent=d ? tr`${displayImageName(d.name)} · ${d.meta.width} × ${d.meta.height} px · ${d.meta.bits} bit/通道 · ${d.meta.format}` : t("导入单页 TIFF、PNG 或 JPEG");
+    const automatic=d?.confirmation_source==="Hybrid" ? t("单排自动定量") : d?.confirmation_source==="Profile" ? t("补检自动定量")
+        : d?.confirmation_source==="AI" ? t("AI 自动定量") : t("ROI 已确认");
     $("roi-status").textContent=d?.confirmed ? automatic
-        : d?.bands.length ? "等待确认" : d ? "等待绘制条带" : "无图像";
+        : d?.bands.length ? t("等待确认") : d ? t("等待绘制条带") : t("无图像");
     $("roi-status").classList.toggle("confirmed",!!d?.confirmed);
     $("constrain").checked=d?.constrain ?? true;
     $("confirm-roi").disabled=!d?.bands.length || d.confirmed;
+    const row=d ? rowForEqualization(d) : [];
     $("detect").disabled=!d?.detection_region || busyAI;
+    $("equalize-row").disabled=busyAI || row.length<2;
     $("detect-lane").disabled=!selection().some(r=>r.lane_id) || busyAI;
     $("mode-region").disabled=!d || busyAI;
     $("clear-region").disabled=!d?.detection_region || busyAI;
@@ -406,10 +425,18 @@ function draw() {
     $("replace-region").checked=!!d?.replace_region;
     $("minimum").disabled=$("minimum-slider").disabled=busyAI;
     $("detect-method").disabled=busyAI;
-    $("detect-region-info").textContent=d?.detection_region
-        ? `检测框 · (${d.detection_region.x}, ${d.detection_region.y}) · ${d.detection_region.width} × ${d.detection_region.height} px`
-            +(d.scan_region?.height<d.detection_region.height ? ` · 实际识别行高 ${d.scan_region.height} px` : "")
-        : "在图像上拖框，松开鼠标后自动识别。";
+    const sizes=new Map();
+    for (const band of row) {
+        const key=`${band.width} × ${band.height} px`;
+        sizes.set(key,(sizes.get(key) || 0)+1);
+    }
+    const sizeNote=sizes.size===1 ? tr` · 本排矩形：${sizes.keys().next().value}`
+        : sizes.size>1 ? tr` · 本排有 ${sizes.size} 种矩形尺寸` : "";
+    const reviewNote=row.some(b=>b.rectangle_review && !b.geometry_edited) ? t(" · 请复核可能盖到相邻信号或未包住整条带的框。") : "";
+    $("detect-region-info").textContent=(d?.detection_region
+        ? tr`检测框 · (${d.detection_region.x}, ${d.detection_region.y}) · ${d.detection_region.width} × ${d.detection_region.height} px`
+            +(d.scan_region?.height<d.detection_region.height ? tr` · 实际识别行高 ${d.scan_region.height} px` : "")
+        : t("在图像上拖框，松开鼠标后自动识别。"))+sizeNote+reviewNote;
     $("undo").disabled=!d?.undo.length;
     $("redo").disabled=!d?.redo.length;
     $("clear").disabled=!rois().length;
@@ -429,7 +456,7 @@ function dots(r) {
 function treeItem(r,labels) {
     const active=selected.includes(key(r));
     const parent=selection().some(b=>b.parent_lane_id===r.lane_id && !!r.lane_id);
-    const label=displayLabel(r,labels)+(r.protein_name ? " · "+r.protein_name : "")+(r.locked ? " · 锁定" : "");
+    const label=displayLabel(r,labels)+(r.protein_name ? " · "+r.protein_name : "")+(r.locked ? t(" · 锁定") : "");
     return `<button class="tree-button ${r.band_id?"band":""} ${active?"active":""} ${parent?"parent-active":""}" data-tree="${esc(key(r))}"><i class="${dots(r)}"></i><span>${esc(label)}</span></button>`;
 }
 
@@ -449,13 +476,137 @@ function assignLaneGroup(d,lane,group) {
     for (const b of d.bands.filter(b=>b.parent_lane_id===lane.lane_id)) b.group_name="";
 }
 
+const laneAssignments = image => [...image.lanes].sort(leftToRight).map(lane=>laneGroup(image,lane));
+
+function applySampleDistribution(d,distribution) {
+    // A missed lane can shift later ranks. Wait until the number of lanes matches.
+    if (d.lanes.length!==distribution.length) return;
+    [...d.lanes].sort(leftToRight).forEach((lane,i)=>{
+        if ((lane.group_name || "")!==distribution[i] || lane.group_name===undefined && laneGroup(d,lane)!==distribution[i]) {
+            assignLaneGroup(d,lane,distribution[i]);
+        }
+    });
+}
+
+function setSampleDistribution(distribution) {
+    project.sample_groups=[...distribution];
+    for (const image of project.images) applySampleDistribution(image,distribution);
+}
+
+function restoreLegacySampleDistribution() {
+    if (project.sample_groups) return false;
+    const assignments=project.images.map(laneAssignments);
+    const source=assignments.sort((a,b)=>b.filter(Boolean).length-a.filter(Boolean).length || b.length-a.length)[0];
+    if (!source?.some(Boolean)) return false;
+    const comparable=assignments.filter(row=>row.length===source.length);
+    if (comparable.some(row=>row.some((group,i)=>group && group!==source[i]))) return false;
+    setSampleDistribution(source);
+    return true;
+}
+
+function commitLaneDistribution(action,before) {
+    const d=doc(), previous=project.sample_groups;
+    if (previous?.length && previous.length!==d.lanes.length) return commit(action,before,true);
+    const prior=previous?.length ? previous : laneAssignments(before);
+    const next=laneAssignments(d);
+    setSampleDistribution(next);
+    const change=JSON.stringify(prior)===JSON.stringify(next) ? null : {before:prior,after:next};
+    return commit(action,before,true,change);
+}
+
 const imageProtein = d => d.name.startsWith("模拟示例") ? "" : d.name.replace(/\.(tiff?|png|jpe?g)$/i,"").trim();
 const centerY = band => band.y+band.height/2;
+const centerX = band => band.x+band.width/2;
+const bandEvidence = band => band.geometry_edited ? band : band.detected_rect || band;
 const sameBandRow = (a,b) => Math.abs(centerY(a)-centerY(b))<=Math.max(3,.75*Math.min(a.height,b.height));
 const inRegion = (band,region) => !!region && band.x+band.width/2>=region.x &&
     band.x+band.width/2<region.x+region.width && centerY(band)>=region.y && centerY(band)<region.y+region.height;
 const rowBands = (d,region=d.scan_region || d.detection_region) =>
     d.detection_lane ? [] : d.bands.filter(b=>inRegion(b,region));
+
+function rowForEqualization(d) {
+    const rows=bandRows(d.bands);
+    const picked=new Set(selection().filter(band=>band.band_id).map(band=>band.manual_row_id || ""));
+    if (picked.size>1) return [];
+    if (picked.size===1) return rows.find(row=>picked.has(row.id))?.bands ?? [];
+    return rows.find(row=>row.id===d.detection_row_id)?.bands ?? (rows.length===1 ? rows[0].bands : []);
+}
+
+function middleRectangle(rectangles) {
+    const byArea=[...rectangles].sort((a,b)=>a.width*a.height-b.width*b.height);
+    return byArea[Math.floor((byArea.length-1)/2)];
+}
+
+function centeredBandBox(rect, center, width, height, boundary) {
+    const anchor=center ? {...center,width:0,height:0} : rect;
+    return centeredBox(anchor,width,height,boundary);
+}
+
+async function findBandCenters(d,rectangles,before,allowFallback=false) {
+    const settings=JSON.stringify(d.settings);
+    let centers;
+    try {
+        const response=await api("/api/band-centers",{id:d.id,settings:d.settings,rectangles:rectangles.map(box)},
+            allowFallback ? AbortSignal.timeout(800) : undefined);
+        if (!Array.isArray(response.centers) || response.centers.length!==rectangles.length) {
+            throw new Error(t("灰度定位返回了无效结果。"));
+        }
+        centers=response.centers;
+    } catch (error) {
+        if (!allowFallback) throw error;
+        centers=null;
+    }
+    if (doc()!==d || JSON.stringify(snapshot(d))!==JSON.stringify(before) || JSON.stringify(d.settings)!==settings) {
+        throw new Error(t("定位期间图像、参数或 ROI 已更改，请重试。"));
+    }
+    return centers;
+}
+
+function equalizeBandSizes(d,bands,template,region=null,centers=new Map()) {
+    if (!template) return {changed:0,blocked:0};
+    const {width,height}=template;
+    const evidence=new Map(d.bands.map(b=>[b,box(bandEvidence(b))]));
+    let changed=0,blocked=0;
+    for (const band of bands) {
+        const lane=laneFor(band);
+        const own=evidence.get(band);
+        const fitsRegion=region && width<=region.width && height<=region.height && inRegion(own,region);
+        const boundary=lane.locked && d.constrain ? lane : fitsRegion ? region : imageRect();
+        const center=centers.has(band) ? centers.get(band) : !band.geometry_edited && band.signal_center;
+        const next=centeredBandBox(own,center,width,height,boundary);
+        if (Object.keys(next).every(key=>next[key]===band[key])) continue;
+        if (band.locked || width>boundary.width || height>boundary.height) {
+            blocked++;
+            continue;
+        }
+        band.rectangle_review=!within(own,next) || [...evidence].some(([peer,rect])=>peer!==band && overlap(next,rect));
+        if (band.source!=="Manual") {
+            band.detected_rect ??= own;
+            band.standard_size=true;
+        }
+        Object.assign(band,next);
+        if (!lane.locked) Object.assign(lane,union([lane,band]));
+        changed++;
+    }
+    return {changed,blocked};
+}
+
+function rememberRowRegion(d,id,region) {
+    if (!id || !region) return;
+    d.row_regions ??= {};
+    d.row_regions[id] ??= box(region);
+}
+
+function chooseRowFromBands(bands) {
+    return bandRows(bands).filter(row=>row.id).sort((a,b)=>b.bands.length-a.bands.length)[0]?.id;
+}
+
+function nameForNewBand(d,related,useImageDefault=false) {
+    const useDefault=related.length ? related.some(b=>b.protein_inherited) : useImageDefault || !d.bands.length;
+    const name=d.pending_row_protein || rowProtein(related) || (useDefault ? imageProtein(d) : "");
+    return {name,inherited:useDefault && !d.pending_row_protein && name===imageProtein(d)
+        && related.every(b=>b.protein_name!==name || b.protein_inherited!==false)};
+}
 
 function layoutSources() {
     return project.images.flatMap(image=>{
@@ -467,7 +618,7 @@ function layoutSources() {
             channel:original.rgb ? "Composite" : image.settings.channel, view:"original",
             low:original.low ?? 0, high:original.high ?? 100, invert:!!original.invert,
         });
-        const add=(crop,bands,kind)=>{
+        const add=(crop,bands,kind,rowId="",legacyCrop=crop)=>{
             const detected=new Set(bands.map(band=>band.parent_lane_id));
             const centers=detected.size===bands.length ? bands.map(band=>({
                 x:band.x+band.width/2,y:band.y+band.height/2,width:band.width,height:band.height,lane:band.parent_lane_id,
@@ -476,19 +627,31 @@ function layoutSources() {
                 l.x+l.width/2>=crop.x && l.x+l.width/2<crop.x+crop.width)
                 .sort(leftToRight).map(l=>({center:l.x+l.width/2,group:laneGroup(image,l),lane:l.lane_id}));
             const imageKey=image.layout_key || image.id;
-            const key=[imageKey,crop.x,crop.y,crop.width,crop.height].join(":");
+            const legacyKey=[imageKey,legacyCrop.x,legacyCrop.y,legacyCrop.width,legacyCrop.height].join(":");
+            const key=rowId ? `${imageKey}:row:${rowId}` : legacyKey;
             if (rows.some(row=>row.key===key)) return;
-            rows.push({key,name:image.name,protein:rowProtein(bands) || imageProtein(image) || image.name,
+            rows.push({key,legacyKey,name:image.name,protein:rowProtein(bands),
                 crop:box(crop),bounds,lanes,centers,bandBoxes:bands.map(box),
                 pivot:{x:crop.x+crop.width/2,y:crop.y+crop.height/2},
                 kind,url:"/api/image/"+image.id+"?"+preview});
             bands.forEach(band=>used.add(band.band_id));
         };
+        for (const {id,bands} of bandRows(image.bands)) {
+            if (!id) continue;
+            const area=union(bands);
+            const padded={x:area.x-4,y:area.y-4,width:area.width+8,height:area.height+8};
+            const registered=image.row_regions?.[id];
+            const original=registered || regions.find(region=>bands.some(band=>inRegion(band,region)) &&
+                image.bands.every(band=>!band.manual_row_id || band.manual_row_id===id || !inRegion(band,region)));
+            const legacyCrop=intersection(original || padded,bounds);
+            const crop=original ? intersection(union([original,area]),bounds) : legacyCrop;
+            if (crop) add(crop,bands,original ? "AI 框选区域" : "条带框范围",id,legacyCrop || crop);
+        }
         for (const [index,region] of regions.entries()) {
             const crop=intersection(region,bounds);
             if (!crop) continue;
-            const bands=image.bands.filter(b=>inRegion(b,crop));
-            if (bands.some(b=>!used.has(b.band_id)) || (index===0 && image.detection_region && !bands.length)) {
+            const bands=image.bands.filter(b=>!used.has(b.band_id) && inRegion(b,crop));
+            if (bands.length || (index===0 && image.detection_region && !image.bands.length)) {
                 add(crop,bands,"AI 框选区域");
             }
         }
@@ -511,7 +674,7 @@ function layoutSources() {
 let blotLayoutWindow, blotGroupSignature;
 const blotGroupState=()=>JSON.stringify(project.images.map(image=>[image.id,
     image.lanes.map(lane=>[lane.lane_id,lane.group_name]),
-    image.bands.filter(band=>band.group_name).map(band=>[band.parent_lane_id,band.group_name])]));
+    image.bands.map(band=>[band.band_id,band.parent_lane_id,band.group_name,band.manual_row_id,band.protein_name])]));
 
 function postBlotLayout(groupsOnly=false) {
     if (!blotLayoutWindow || blotLayoutWindow.closed) return;
@@ -522,14 +685,14 @@ function postBlotLayout(groupsOnly=false) {
 }
 
 $("open-blot-layout").onclick=()=>{
-    if (!project.images.length) return notify("请先导入图像。",true);
+    if (!project.images.length) return notify(t("请先导入图像。"),true);
     if (blotLayoutWindow && !blotLayoutWindow.closed) {
         blotLayoutWindow.focus();
         postBlotLayout();
         return;
     }
     blotLayoutWindow=window.open("/blot-layout","wb-blot-layout","popup,width=1390,height=900");
-    if (!blotLayoutWindow) notify("请允许 Studio 打开条带排版窗口。",true);
+    if (!blotLayoutWindow) notify(t("请允许 Studio 打开条带排版窗口。"),true);
 };
 window.addEventListener("message",event=>{
     if (event.origin!==location.origin || event.source!==blotLayoutWindow) return;
@@ -543,15 +706,6 @@ window.addEventListener("message",event=>{
     }
 });
 
-function proteinRow(d) {
-    const selectedBands=selection().filter(b=>b.band_id);
-    const anchor=selectedBands[0];
-    const id=anchor?.manual_row_id || (!anchor && d.manual_row_id);
-    if (id) return d.bands.filter(b=>b.manual_row_id===id);
-    if (anchor) return d.bands.filter(b=>sameBandRow(b,anchor));
-    return rowBands(d);
-}
-
 function rowProtein(bands) {
     const names=new Set(bands.map(b=>(b.protein_name || "").trim()).filter(Boolean));
     return names.size===1 ? [...names][0] : "";
@@ -564,45 +718,64 @@ function laneSample(d,lane) {
 }
 
 function syncBatchFields(d) {
-    const protein=$("row-protein-name"), override=$("row-protein-override"), samples=$("lane-sample-names");
-    protein.disabled=!d;
-    $("edit-row-protein").disabled=!d;
+    const samples=$("lane-sample-names");
     samples.disabled=!d?.lanes.length;
-    protein.value=d ? imageProtein(d) : "";
-    if (document.activeElement!==override) {
-        const row=d ? proteinRow(d) : [];
-        const values=new Set(row.filter(b=>!b.protein_inherited && b.protein_name!==protein.value)
-            .map(b=>b.protein_name).filter(Boolean));
-        override.value=row.length ? (values.size===1 ? [...values][0] : "") : (d?.pending_row_protein || "");
-    }
     if (document.activeElement!==samples) {
         const ids=d?.lanes.map((lane,i)=>laneSample(d,lane) || String(i+1)) || [];
         samples.value=ids.join(", ");
-        samples.placeholder=ids.length ? `填写 ${ids.length} 个 ID，逗号或换行分隔` : "识别泳道后可批量填写";
+        samples.placeholder=ids.length ? tr`填写 ${ids.length} 个 ID，逗号或换行分隔` : t("识别泳道后可批量填写");
     }
+}
+
+function renderProteinRows(d) {
+    const list=$("protein-row-list");
+    if (list.contains(document.activeElement)) return;
+    const rows=d ? bandRows(d.bands).map(row=>({id:row.id,name:rowProtein(row.bands),top:row.top})) : [];
+    const region=d?.detection_region;
+    if (region && !d.detection_lane && !d.detection_row_id && !busyAI && !rowBands(d).length) {
+        const top=2*region.y+region.height;
+        const after=rows.findIndex(row=>row.top>top);
+        rows.splice(after<0 ? rows.length : after,0,{name:d.pending_row_protein || "",pending:true});
+    }
+    const signature=JSON.stringify([locale(),rows.map(({id,name,pending})=>[id,name,pending])]);
+    if (list.dataset.signature===signature) return;
+    list.dataset.signature=signature;
+    list.innerHTML=rows.map(({id,name,pending},i)=>{
+        const label=tr`第 ${i+1} 排蛋白名`;
+        const attributes=pending ? "data-pending-protein" : `data-protein-row="${esc(id)}"`;
+        return `<label class="field">${label}<input ${attributes} list="protein-options" value="${esc(name)}"
+            placeholder="${t("填写蛋白名以用于统计和排版")}"></label>`;
+    }).join("");
 }
 
 function renderTree() {
     postBlotLayout(true);
-    $("images").innerHTML=project.images.map((d,i)=>`<div class="image-row"><button class="tree-button image-name ${i===project.active?"active":""}" data-image="${i}" title="${esc(d.name)}"><span>${esc(d.name)}</span></button>
-        <button type="button" data-rename-image="${i}" aria-label="重命名 ${esc(d.name)}" title="重命名">✎</button>
-        <button type="button" data-delete-image="${i}" aria-label="删除 ${esc(d.name)}" title="从项目移除">×</button></div>`).join("")
-        || "<p>等待导入图像</p>";
+    $("images").innerHTML=project.images.map((d,i)=>{
+        const name=esc(displayImageName(d.name));
+        return tr`<div class="image-row"><button class="tree-button image-name ${i===project.active?"active":""}" data-image="${i}" title="${name}"><span>${name}</span></button>
+        <button type="button" data-rename-image="${i}" aria-label="重命名 ${name}" title="重命名">✎</button>
+        <button type="button" data-delete-image="${i}" aria-label="删除 ${name}" title="从项目移除">×</button></div>`;
+    }).join("")
+        || t("<p>等待导入图像</p>");
     const d=doc();
+    renderProteinRows(d);
     syncBatchFields(d);
     const groups=groupNames();
     $("sample-group-list").innerHTML=groups.map(name=>{
         const count=d?.lanes.filter(l=>laneGroup(d,l)===name).length || 0;
-        return `<div class="sample-group-row"><input data-group-name="${esc(name)}" aria-label="编辑组名 ${esc(name)}" value="${esc(name)}">
+        return tr`<div class="sample-group-row"><input data-group-name="${esc(name)}" aria-label="编辑组名 ${esc(name)}" value="${esc(name)}">
             <input data-group-size="${esc(name)}" aria-label="${esc(name)} 样品数" title="当前图像的样品数" type="number" min="0"
             max="${d?.lanes.length || 0}" value="${count}" ${d?.lanes.length ? "" : "disabled"}>
             <button type="button" data-remove-group="${esc(name)}" aria-label="删除分组 ${esc(name)}" title="删除分组">×</button></div>`;
     }).join("");
     const sampleLanes=d?.lanes || [];
     const unassigned=sampleLanes.filter(l=>!laneGroup(d,l)).length;
-    $("sample-lane-summary").textContent=sampleLanes.length ? `${sampleLanes.length} 个样品 · ${unassigned} 个未分组` : "识别或绘制泳道后显示样品。";
+    const expected=project.sample_groups?.length;
+    const mismatch=expected && sampleLanes.length && sampleLanes.length!==expected;
+    $("sample-lane-summary").textContent=sampleLanes.length ? tr`${sampleLanes.length} 个样品 · ${unassigned} 个未分组`
+        +(mismatch ? tr` · 项目分布为 ${expected} 个泳道，请核对本图分组。` : "") : t("识别或绘制泳道后显示样品。");
     if (!sampleLanes.length) {
-        $("roi-tree").innerHTML="<p>使用 AI 识别，或手动画出泳道和条带。</p>";
+        $("roi-tree").innerHTML=t("<p>使用 AI 识别，或手动画出泳道和条带。</p>");
         return;
     }
     const labels=roiLabels(d);
@@ -610,8 +783,8 @@ function renderTree() {
         const group=laneGroup(d,lane);
         const options=groups.map(name=>`<option value="${esc(name)}" ${name===group?"selected":""}>${esc(name)}</option>`).join("");
         const bands=d.bands.filter(b=>b.parent_lane_id===lane.lane_id);
-        const sample=laneSample(d,lane) || "样品 "+(i+1);
-        return `<div class="sample-lane">${treeItem(lane,labels)}
+        const sample=laneSample(d,lane) || t("样品 ")+(i+1);
+        return tr`<div class="sample-lane">${treeItem(lane,labels)}
             <div class="sample-lane-fields"><label class="field">${esc(sample)}
             <select data-lane-group="${esc(lane.lane_id)}" aria-label="${labels.get(key(lane))} 分组"><option value="">未分组</option>${options}</select></label></div>
             ${bands.map(b=>treeItem(b,labels)).join("")}</div>`;
@@ -624,13 +797,13 @@ function renderSelection() {
         merge:records.length<2 || records.some(b=>!b.band_id||b.locked||b.parent_lane_id!==r.parent_lane_id),
         remove:!records.some(b=>!b.locked)})) $(button).disabled=disabled;
     if (!r || !d) {
-        $("selection").innerHTML='<p class="subtle">选中矩形查看坐标和定量。</p>';
+        $("selection").innerHTML=t('<p class="subtle">选中矩形查看坐标和定量。</p>');
         return;
     }
     if (records.length>1) {
         const edit=records.every(record=>record.band_id)
-            ? '<label class="field">为选中条带设置蛋白名<input data-bulk-protein list="protein-options" placeholder="按 Enter 或离开输入框应用"></label>' : "";
-        $("selection").innerHTML=`<p class="subtle">已选中 ${records.length} 个 ROI。拖动任一选中框的边缘控制点可同步调整。</p>`+edit;
+            ? t('<label class="field">为选中条带设置蛋白名<input data-bulk-protein list="protein-options" placeholder="按 Enter 或离开输入框应用"></label>') : "";
+        $("selection").innerHTML=tr`<p class="subtle">已选中 ${records.length} 个 ROI。拖动任一选中框的边缘控制点可同步调整。</p>`+edit;
         return;
     }
     const isBand=!!r.band_id;
@@ -639,18 +812,18 @@ function renderSelection() {
     const input=(label,name,placeholder="")=>`<label class="field">${label}<input data-roi-field="${name}" value="${esc(name==="roi_name" ? roiName(r) : r[name])}" placeholder="${esc(placeholder)}"></label>`;
     const options=(items,picked)=>items.map(([id,name])=>`<option value="${esc(id)}" ${id===picked?"selected":""}>${esc(name)}</option>`).join("");
     const choose=(label,name,items)=>`<label class="field">${label}<select data-roi-field="${name}">${options(items,r[name])}</select></label>`;
-    let content=input(isBand ? "条带备注名" : "泳道备注名","roi_name");
+    let content=input(isBand ? t("条带备注名") : t("泳道备注名"),"roi_name");
     if (isBand) {
-        content+=choose("父泳道","parent_lane_id",d.lanes.map(l=>[l.lane_id,displayLabel(l,labels)]));
-        content+=input("蛋白名称","protein_name")+input("生物学重复 ID","sample_name",parent.sample_name || "沿用泳道设置")
-            +input("组别","group_name",parent.group_name || "沿用泳道设置");
-        content+=choose("指定内参","reference_band_id",[["","按蛋白自动配对"],...d.bands
+        content+=choose(t("父泳道"),"parent_lane_id",d.lanes.map(l=>[l.lane_id,displayLabel(l,labels)]));
+        content+=input(t("蛋白名称"),"protein_name")+input(t("生物学重复 ID"),"sample_name",parent.sample_name || t("沿用泳道设置"))
+            +input(t("组别"),"group_name",parent.group_name || t("沿用泳道设置"));
+        content+=choose(t("指定内参"),"reference_band_id",[["",t("按蛋白自动配对")],...d.bands
             .filter(b=>b!==r && b.parent_lane_id===r.parent_lane_id).map(b=>[b.band_id,displayLabel(b,labels)+(b.protein_name ? " · "+b.protein_name : "")])]);
-        if (r.mask_id) content+=choose("测量区域","quantification_method",[["rectangle","矩形"],["mask","AI Mask（可调范围）"]]);
-    } else content+=input("生物学重复 ID","sample_name")+input("组别","group_name");
+        if (r.mask_id) content+=choose(t("测量区域"),"quantification_method",[["rectangle",t("矩形")],["mask",t("AI Mask（可调范围）")]]);
+    } else content+=input(t("生物学重复 ID"),"sample_name")+input(t("组别"),"group_name");
     const locked=r.locked ? "checked" : "", visible=r.visible ? "checked" : "";
-    const details=value ? `<p class="stats-mini">原始积分 ${num(value.integrated_density)} · CTCF ${num(value.ctcf)}<br>背景 ${num(value.background_mean)} · 饱和 ${num(value.saturation_percentage)}% (${value.saturated_pixel_count} px)</p>`: "";
-    $("selection").innerHTML=`<div class="selected-info"><p>${esc(displayLabel(r,labels))} · ${esc(r.source)} · (${r.x}, ${r.y}) · ${r.width} × ${r.height} px · ${r.width*r.height} px²</p>
+    const details=value ? tr`<p class="stats-mini">原始积分 ${num(value.integrated_density)} · CTCF ${num(value.ctcf)}<br>背景 ${num(value.background_mean)} · 饱和 ${num(value.saturation_percentage)}% (${value.saturated_pixel_count} px)</p>`: "";
+    $("selection").innerHTML=tr`<div class="selected-info"><p>${esc(displayLabel(r,labels))} · ${esc(r.source)} · (${r.x}, ${r.y}) · ${r.width} × ${r.height} px · ${r.width*r.height} px²</p>
         <div class="fields">${content}</div><div class="display-options"><label><input data-roi-field="locked" type="checkbox" ${locked}>锁定</label>
         <label><input data-roi-field="visible" type="checkbox" ${visible}>显示</label></div>${details}</div>`;
 }
@@ -734,7 +907,7 @@ function startEdit(pt,id,edge) {
             singleCanvasROI=singleOnClick;
             draw();
         }
-        notify("泳道或其子条带已锁定。",true);
+        notify(t("泳道或其子条带已锁定。"),true);
         return false;
     }
     const {lanes:movingLanes,ids}=movingIDs(selection());
@@ -787,14 +960,22 @@ function applyROIMovement({original,ids,edge},dx,dy) {
         }
     }
     const expanded=new Set();
+    const moveBand=(band,geometry,old)=>{
+        Object.assign(band,geometry);
+        if (old.geometry_edited || Object.keys(geometry).some(key=>geometry[key]!==old[key])) band.geometry_edited=true;
+        else delete band.geometry_edited;
+    };
     for (const {r,old,parent,free,boundary} of shapes) {
-        Object.assign(r,dragBox(old,dx,dy,edge,boundary));
+        const geometry=dragBox(old,dx,dy,edge,boundary);
         if (r.lane_id) {
+            Object.assign(r,geometry);
             for (const band of d.bands.filter(b=>b.parent_lane_id===r.lane_id)) {
-                Object.assign(band,transformChild(original.get(key(band)),old,r,d.constrain,image));
+                const previous=original.get(key(band));
+                moveBand(band,transformChild(previous,old,r,d.constrain,image),previous);
             }
-        } else if (free) {
-            expanded.add(parent);
+        } else {
+            moveBand(r,geometry,old);
+            if (free) expanded.add(parent);
         }
     }
     for (const lane of expanded) {
@@ -840,7 +1021,7 @@ async function up(event) {
             await detect().catch(fail);
         } else {
             try {
-                addROI(action.draft);
+                await addROI(action.draft);
             } catch (error) {
                 fail(error);
             }
@@ -858,7 +1039,7 @@ function chooseDialog(title,message,options=[]) {
         if (options.length) {
             const select=document.createElement("select");
             for (const [value,label] of options) select.add(new Option(label,value));
-            select.setAttribute("aria-label","选择操作");
+            select.setAttribute("aria-label",t("选择操作"));
             $("choice-options").append(select);
         }
         dialog.returnValue="";
@@ -869,13 +1050,24 @@ function chooseDialog(title,message,options=[]) {
 
 const manualType = () => $("manual-draw-type").value;
 
-function manualROIs(rect) {
+function drawnROIs(rect) {
     const type=manualType();
     if (type==="band") {
-        return doc().lanes.flatMap(lane=>{
+        const d=doc();
+        const hits=d.lanes.flatMap(lane=>{
             const band=intersection(rect,lane);
             return band ? [{band,parent:lane.lane_id}] : [];
         });
+        const centerXOfDraw=centerX(rect);
+        if (hits.some(({band})=>band.x<=centerXOfDraw && centerXOfDraw<band.x+band.width)) return hits;
+        const row=manualBandRow(d,rect);
+        const inRowRegion=row.inAI || row.containingRow;
+        const size=automaticRowSize(row.related);
+        // A missed lane has no parent ROI to intersect. Use the drawn box as its seed.
+        if (inRowRegion && (!hits.length || size && rect.width<=size.width)) {
+            return [{lane:box(rect),band:box(rect)}];
+        }
+        return hits;
     }
     const count=$("manual-lane-count");
     if (!count.validity.valid) return [];
@@ -883,36 +1075,112 @@ function manualROIs(rect) {
         .map(lane=>type==="nested" ? {lane,band:box(lane)} : {lane});
 }
 
-function addROI(rect) {
+function manualBandRow(d, band) {
+    if (!band) return {related:[]};
+    const inAI=!d.detection_lane && inRegion(band,d.detection_region);
+    const aligned=d.bands.filter(b=>sameBandRow(bandEvidence(b),band));
+    const distance=b=>Math.abs(centerY(bandEvidence(b))-centerY(band));
+    const nearest=aligned.filter(b=>b.manual_row_id).sort((a,b)=>distance(a)-distance(b))[0];
+    const containingRow=Object.entries(d.row_regions ?? {}).find(([id,region])=>
+        inRegion(band,region) && d.bands.some(b=>b.manual_row_id===id));
+    const id=nearest?.manual_row_id || (inAI && d.detection_row_id) || containingRow?.[0];
+    return {id,inAI,containingRow,related:id ? d.bands.filter(b=>b.manual_row_id===id) : aligned};
+}
+
+function automaticRowSize(bands) {
+    const automatic=bands.filter(b=>b.source!=="Manual" && !b.geometry_edited);
+    const standardized=automatic.filter(b=>b.standard_size);
+    const sizes=new Map();
+    for (const {width,height} of standardized.length ? standardized : automatic) {
+        const key=`${width}x${height}`;
+        const size=sizes.get(key) || {width,height,count:0};
+        size.count++;
+        sizes.set(key,size);
+    }
+    const [common,other]=[...sizes.values()].sort((a,b)=>b.count-a.count);
+    if (common && common.count>(other?.count ?? 0) && (standardized.length || common.count>1)) return common;
+}
+
+function manualROIs(rect) {
+    const d=doc(), areas=drawnROIs(rect);
+    const first=areas.find(area=>area.band)?.band;
+    const row=manualBandRow(d,first);
+    const size=automaticRowSize(row.related);
+    if (!size) return {areas,row};
+    const adjusted=areas.map(area=>{
+        const {band,parent,lane}=area;
+        if (!band) return area;
+        const boundary=parent ? d.lanes.find(l=>l.lane_id===parent) : imageRect();
+        if (size.width>boundary.width || size.height>boundary.height) return area;
+        const fitted=centeredBox(band,size.width,size.height,boundary);
+        const requiresReview=d.bands.some(b=>overlap(fitted,bandEvidence(b)));
+        if (requiresReview && areas.length>1) return area;
+        if (requiresReview) fitted.rectangle_review=true;
+        return {...area,band:fitted,lane:lane ? box(fitted) : undefined,snapped:true,seed:band};
+    });
+    const overlapping=adjusted.some((area,i)=>area.snapped && adjusted.some((other,j)=>i!==j && other.band && overlap(area.band,other.band)));
+    return {areas:overlapping ? areas : adjusted,row};
+}
+
+async function centerSupplementedBands(d,areas,before) {
+    const seeds=areas.filter(area=>area.band);
+    const centers=await findBandCenters(d,seeds.map(area=>area.seed || area.band),before,true);
+    if (!centers) return null;
+    const refined=seeds.map((area,index)=>{
+        const center=centers[index];
+        if (!center) return area;
+        const {parent,lane,band}=area;
+        const boundary=parent ? d.lanes.find(l=>l.lane_id===parent) : imageRect();
+        const fitted=centeredBandBox(band,center,band.width,band.height,boundary);
+        if (seeds.length>1 && d.bands.some(b=>overlap(fitted,bandEvidence(b)))) return area;
+        return {...area,band:{...band,...fitted,signal_center:center,
+            rectangle_review:band.rectangle_review || d.bands.some(b=>overlap(fitted,bandEvidence(b)))},
+            lane:lane ? box(fitted) : undefined};
+    });
+    return areas.map(area=>{
+        const next=refined[seeds.indexOf(area)];
+        if (!next || refined.some(peer=>peer!==next && overlap(next.band,peer.band)) ||
+            seeds.some(peer=>peer!==area && overlap(next.band,peer.band))) return area;
+        return next;
+    });
+}
+
+async function addROI(rect) {
     const d=doc(), before=snapshot(d), type=manualType();
-    const areas=manualROIs(rect);
+    let {areas,row}=manualROIs(rect);
     if (!areas.length) {
-        if (type==="band") throw new Error("条带框未覆盖泳道，请先画泳道，再拖框覆盖需要的泳道。");
+        if (type==="band") throw new Error(t("条带框未覆盖泳道，请先画泳道，再拖框覆盖需要的泳道。"));
         if (!$("manual-lane-count").checkValidity()) {
             $("manual-lane-count").focus();
-            throw new Error("泳道数量请输入 1–100 的整数。");
+            throw new Error(t("泳道数量请输入 1–100 的整数。"));
         }
-        throw new Error("大框太小，无法为指定数量的泳道留出间距。请扩大框选范围或减少泳道数。");
+        throw new Error(t("大框太小，无法为指定数量的泳道留出间距。请扩大框选范围或减少泳道数。"));
     }
-    const first=areas.find(area=>area.band)?.band;
-    const inAI=first && !d.detection_lane && inRegion(first,d.detection_region);
-    const aligned=first ? d.bands.filter(b=>sameBandRow(b,first)).sort((a,b)=>Math.abs(centerY(a)-centerY(first))-Math.abs(centerY(b)-centerY(first))) : [];
-    const aiRow=inAI ? d.bands.filter(b=>d.detection_row_id && b.manual_row_id===d.detection_row_id) : [];
-    const related=aiRow.length ? aiRow : aligned;
-    const rowId=first ? (inAI && d.detection_row_id) || related[0]?.manual_row_id || crypto.randomUUID() : null;
-    const protein=d.pending_row_protein || rowProtein(related) || imageProtein(d);
-    const inherited=!d.pending_row_protein && protein===imageProtein(d)
-        && related.every(b=>b.protein_name!==protein || b.protein_inherited!==false);
+    const {id:existingRow,inAI,containingRow,related}=row;
+    let centerUnavailable=false;
+    if (related.some(b=>b.source!=="Manual") && areas.some(area=>area.band)) {
+        const centered=await centerSupplementedBands(d,areas,before);
+        centerUnavailable=!centered;
+        areas=centered ?? areas;
+    }
+    const rowId=areas.some(area=>area.band) ? existingRow || crypto.randomUUID() : null;
+    const {name:protein,inherited}=nameForNewBand(d,related,!inAI && !containingRow);
     if (rowId) d.manual_row_id=rowId;
-    if (inAI && rowId) d.detection_row_id=rowId;
+    if (inAI && rowId) {
+        d.detection_row_id=rowId;
+        rememberRowRegion(d,rowId,d.detection_region);
+    }
     for (const band of related) band.manual_row_id ||= rowId;
     const existing=[...d.lanes];
-    const added=areas.map(({lane,band,parent})=>{
+    const added=areas.map(({lane,band,parent,snapped})=>{
         let roi;
         if (lane) {
             const alignedLanes=band ? existing.filter(l=>{
                 const common=Math.min(l.x+l.width,band.x+band.width)-Math.max(l.x,band.x);
-                return common>=.7*Math.max(l.width,band.width) && !l.locked
+                const center=band.x+band.width/2;
+                const aligned=snapped ? center>=l.x && center<=l.x+l.width && common>=.65*Math.min(l.width,band.width)
+                    : common>=.7*Math.max(l.width,band.width);
+                return aligned && !l.locked
                     && d.bands.filter(b=>b.parent_lane_id===l.lane_id).every(b=>!sameBandRow(b,band));
             }) : [];
             if (alignedLanes.length===1) {
@@ -938,6 +1206,7 @@ function addROI(rect) {
     if (rowId) d.pending_row_protein="";
     const unit=type==="lane" ? "个泳道" : "个条带";
     commit(`新建 ${areas.length} ${unit}`,before);
+    if (centerUnavailable) notify(t("已按拖选位置保存条带框，灰度自动居中暂不可用。"));
 }
 
 
@@ -945,9 +1214,9 @@ function updateROI(field,value) {
     const d=doc(), r=selection()[0], before=snapshot(d);
     const name=value?.trim ? value.trim() : value;
     if (field==="parent_lane_id" && name!==r.parent_lane_id) {
-        if (r.locked) throw new Error("请先解锁条带。");
+        if (r.locked) throw new Error(t("请先解锁条带。"));
         const parent=d.lanes.find(l=>l.lane_id===name);
-        if (d.constrain && !within(r,parent)) throw new Error("请先关闭边界限制并移动条带，或调整目标泳道使其包含条带。");
+        if (d.constrain && !within(r,parent)) throw new Error(t("请先关闭边界限制并移动条带，或调整目标泳道使其包含条带。"));
         r.reference_band_id="";
         for (const b of d.bands.filter(b=>b.reference_band_id===r.band_id)) b.reference_band_id="";
     }
@@ -955,6 +1224,7 @@ function updateROI(field,value) {
     else r[field]=name;
     if (field==="protein_name") r.protein_inherited=false;
     selected=[key(r)];
+    if (field==="group_name" && r.lane_id) return commitLaneDistribution("设置泳道分组",before);
     commit("修改 "+field,before,["visible","locked","protein_name","sample_name","group_name","reference_band_id","roi_name"].includes(field));
 }
 
@@ -971,10 +1241,10 @@ async function remove() {
     let destination;
     if (children.length) {
         const locked=children.some(b=>b.locked);
-        const choices=left.filter(l=>!d.constrain || children.every(b=>within(b,l))).map(l=>["move:"+l.lane_id,"保留并转移到 "+l.lane_id]);
-        if (!locked) choices.push(["delete","同时删除子条带"]);
-        if (!choices.length) throw new Error("请先解锁子条带，或准备可容纳全部子条带的目标泳道。");
-        destination=await chooseDialog("删除泳道",`选中的泳道包含 ${children.length} 个条带，请确认如何处理。`,choices);
+        const choices=left.filter(l=>!d.constrain || children.every(b=>within(b,l))).map(l=>["move:"+l.lane_id,t("保留并转移到 ")+l.lane_id]);
+        if (!locked) choices.push(["delete",t("同时删除子条带")]);
+        if (!choices.length) throw new Error(t("请先解锁子条带，或准备可容纳全部子条带的目标泳道。"));
+        destination=await chooseDialog(t("删除泳道"),tr`选中的泳道包含 ${children.length} 个条带，请确认如何处理。`,choices);
         if (!destination) return;
     }
     const before=snapshot(d);
@@ -992,13 +1262,14 @@ async function remove() {
 
 async function clear() {
     if (!doc() || !rois().length) return;
-    if (rois().some(r=>r.locked)) throw new Error("请先解锁所有 ROI。");
-    if (!await chooseDialog("清空当前图像","确认删除当前图像中的所有泳道及条带？")) return;
+    if (rois().some(r=>r.locked)) throw new Error(t("请先解锁所有 ROI。"));
+    if (!await chooseDialog(t("清空当前图像"),t("确认删除当前图像中的所有泳道及条带？"))) return;
     const before=snapshot(doc());
     doc().lanes=[];
     doc().bands=[];
     doc().manual_row_id=null;
     doc().detection_row_id=null;
+    doc().row_regions={};
     selected=[];
     commit("清空 ROI",before);
 }
@@ -1028,10 +1299,10 @@ function copy() {
 async function split() {
     const r=selection()[0], d=doc();
     const options=[];
-    if (r.height>1) options.push(["height","分成上下两框"]);
-    if (r.width>1) options.push(["width","分成左右两框"]);
-    if (!options.length) throw new Error("该条带尺寸太小。");
-    const axis=await chooseDialog("拆分条带","在选定方向的中点拆分。",options);
+    if (r.height>1) options.push(["height",t("分成上下两框")]);
+    if (r.width>1) options.push(["width",t("分成左右两框")]);
+    if (!options.length) throw new Error(t("该条带尺寸太小。"));
+    const axis=await chooseDialog(t("拆分条带"),t("在选定方向的中点拆分。"),options);
     if (!axis) return;
     const before=snapshot(d), position=axis==="height" ? "y" : "x", first=Math.floor(r[axis]/2);
     const b1=manualBandFrom(r,{[axis]:first});
@@ -1047,7 +1318,7 @@ async function split() {
 
 async function merge() {
     const records=selection(), d=doc(), first=records[0];
-    if (!await chooseDialog("合并条带","使用覆盖所有选中条带的矩形，继承第一个条带的注释。")) return;
+    if (!await chooseDialog(t("合并条带"),t("使用覆盖所有选中条带的矩形，继承第一个条带的注释。"))) return;
     const before=snapshot(d);
     const combined=manualBandFrom(first,union(records));
     combined.band_id=first.band_id;
@@ -1070,35 +1341,64 @@ function setRegion(region, lane=null) {
     draw();
 }
 
-function acceptDetections(d, found, region, replace, laneId) {
-    const originalLanes=[...d.lanes], updated=new Set();
+function acceptDetections(d, found, region, replace, laneId, rowId, refreshAutomatic) {
+    const originalLanes=[...d.lanes], originalBands=[...d.bands], updated=new Set();
+    const laneCenters=new Map(originalLanes.map(l=>{
+        const centers=originalBands.filter(b=>b.parent_lane_id===l.lane_id).map(b=>centerX(bandEvidence(b))).sort((a,b)=>a-b);
+        return [l,centers[Math.floor(centers.length/2)] ?? centerX(l)];
+    }));
     let added=0, replaced=0, skipped=0;
     for (const group of found.lanes) {
         let newLane;
         for (const b of group.bands) {
-            const hits=d.bands.filter(existing=>overlap(b,existing));
-            const lanes=originalLanes.filter(l=>within(b,l));
+            const core=bandEvidence(b);
+            const hits=originalBands.filter(existing=>overlap(core,bandEvidence(existing)));
+            if (b.detected_rect && hits.length>1) {
+                const distance=existing=>{
+                    const evidence=bandEvidence(existing);
+                    return Math.hypot(centerX(core)-centerX(evidence),centerY(core)-centerY(evidence));
+                };
+                hits.sort((a,b)=>distance(a)-distance(b));
+                if (distance(hits[0])<distance(hits[1])) hits.length=1;
+            }
+            const lanes=originalLanes.filter(l=>within(core,l));
             const explicit=lanes.find(l=>l.lane_id===laneId);
             let parent=explicit || (lanes.length===1 ? lanes[0] : null);
             if (hits.length) {
                 const prior=hits[0];
                 const tighter=prior.source!=="Manual" && b.width===prior.width && b.height<prior.height && within(b,prior);
-                if (!replace || hits.length!==1 || prior.locked || !within(prior,region) || updated.has(prior) ||
-                    found.method!=="gelgenie" && b.width<=prior.width && !tighter) {
+                const standardized=b.standard_size && prior.source!=="Manual";
+                const autoRefresh=refreshAutomatic && standardized && !prior.geometry_edited;
+                if ((!replace && !autoRefresh) || hits.length!==1 || prior.locked ||
+                    !(autoRefresh ? inRegion(bandEvidence(prior),region) : within(prior,region)) || updated.has(prior) ||
+                    (rowId && prior.manual_row_id && prior.manual_row_id!==rowId) ||
+                    found.method!=="gelgenie" && b.width<=prior.width && !tighter && !standardized) {
                     skipped++;
                     continue;
                 }
                 const priorLane=laneFor(prior);
-                if (found.method!=="gelgenie" && !parent && !priorLane.locked && !lanes.length &&
+                if (b.detected_rect && (within(b,priorLane) || !priorLane.locked)) {
+                    Object.assign(priorLane,union([priorLane,b]));
+                    parent=priorLane;
+                } else if ((found.method!=="gelgenie" || standardized) && !parent && !priorLane.locked && !lanes.length &&
                     originalLanes.every(l=>l===priorLane || !overlap(union([priorLane,b]),l))) {
                     Object.assign(priorLane,union([priorLane,b]));
                     parent=priorLane;
                 }
-                if (parent!==priorLane) {
+                if (parent!==priorLane || !within(b,priorLane)) {
                     skipped++;
                     continue;
                 }
                 Object.assign(prior,box(b),{source:b.source});
+                delete prior.geometry_edited;
+                if (b.standard_size) prior.standard_size=true;
+                else delete prior.standard_size;
+                if (b.detected_rect) prior.detected_rect=box(b.detected_rect);
+                else delete prior.detected_rect;
+                if (b.signal_center) prior.signal_center=b.signal_center;
+                else delete prior.signal_center;
+                if (b.rectangle_review) prior.rectangle_review=true;
+                else delete prior.rectangle_review;
                 if (b.mask_id) {
                     Object.assign(prior,{mask_id:b.mask_id,mask_label:b.mask_label});
                 }
@@ -1110,15 +1410,20 @@ function acceptDetections(d, found, region, replace, laneId) {
                 replaced++;
                 continue;
             }
-            if (!parent && found.method!=="gelgenie" && !lanes.length) {
-                const center=b.x+b.width/2;
+            if (!parent && (found.method!=="gelgenie" || rowId) && (!lanes.length || b.detected_rect)) {
+                const center=centerX(core);
                 const aligned=originalLanes.filter(l=>{
-                    const horizontal=Math.min(b.x+b.width,l.x+l.width)-Math.max(b.x,l.x);
-                    return center>=l.x && center<=l.x+l.width && horizontal>=0.65*Math.min(b.width,l.width);
+                    const horizontal=Math.min(core.x+core.width,l.x+l.width)-Math.max(core.x,l.x);
+                    return center>=l.x && center<=l.x+l.width && horizontal>=0.65*Math.min(core.width,l.width);
                 });
+                if (b.detected_rect && aligned.length>1) {
+                    const distance=l=>Math.abs(center-laneCenters.get(l));
+                    aligned.sort((a,b)=>distance(a)-distance(b));
+                    if (distance(aligned[0])<distance(aligned[1])) aligned.length=1;
+                }
                 if (aligned.length) {
                     const l=aligned[0], expanded=union([l,b]);
-                    if (aligned.length!==1 || l.locked || originalLanes.some(other=>other!==l && overlap(expanded,other))) {
+                    if (aligned.length!==1 || l.locked || !b.detected_rect && originalLanes.some(other=>other!==l && overlap(expanded,other))) {
                         skipped++;
                         continue;
                     }
@@ -1126,7 +1431,14 @@ function acceptDetections(d, found, region, replace, laneId) {
                     parent=l;
                 }
             }
-            if (!parent && originalLanes.some(l=>overlap(b,l))) {
+            if (parent && !within(b,parent)) {
+                if (parent.locked) {
+                    skipped++;
+                    continue;
+                }
+                Object.assign(parent,union([parent,b]));
+            }
+            if (!parent && originalLanes.some(l=>overlap(core,l))) {
                 skipped++;
                 continue;
             }
@@ -1141,54 +1453,69 @@ function acceptDetections(d, found, region, replace, laneId) {
             added++;
         }
     }
-    return {added,replaced,skipped};
+    return {added,replaced,skipped,updated};
 }
 
-async function detect() {
+async function detect(refreshAutomatic=false) {
     const d=doc();
     if (!d?.detection_region || busyAI) return;
     const region=clone(d.detection_region), laneId=d.detection_lane, replace=!!d.replace_region;
     const before=snapshot(d), minimum=d.detection_minimum ?? DEFAULT_MINIMUM, settings=clone(d.settings);
     const method=$("detect-method").value;
-    const sameRow=method!=="gelgenie" && !laneId;
+    const sameRow=!laneId;
 
     busyAI=true;
     draw();
-    notify(method==="gelgenie" ? "GelGenie 正在运行，请稍候。" : "正在识别单排条带…");
+    notify(method==="gelgenie" ? t("GelGenie 正在运行，请稍候。") : t("正在识别单排条带…"));
     try {
         const found=await api("/api/detect",{id:d.id,minimum,region,settings,method});
         if (doc()!==d || JSON.stringify(snapshot(d))!==JSON.stringify(before) || JSON.stringify(settings)!==JSON.stringify(d.settings)) {
-            throw new Error("推理期间图像、参数或 ROI 已更改，请重新识别。");
+            throw new Error(t("推理期间图像、参数或 ROI 已更改，请重新识别。"));
         }
         const scanRegion=found.scan_region || region;
-        const prior=sameRow ? rowBands(d,scanRegion) : [];
-        const existingName=rowProtein(prior);
+        const withinScan=sameRow ? rowBands(d,scanRegion) : [];
+        const aligned=withinScan.filter(band=>found.bands.some(candidate=>sameBandRow(bandEvidence(band),bandEvidence(candidate))));
+        const rowId=sameRow ? d.detection_row_id || chooseRowFromBands(aligned) || crypto.randomUUID() : null;
+        const prior=sameRow ? d.bands.filter(b=>b.manual_row_id===rowId || !b.manual_row_id && aligned.includes(b)) : [];
+        const singleRow=sameRow && (method!=="gelgenie" || found.row_count===1);
+        const centers=new Map();
+        if (singleRow && prior.length) {
+            const resolved=await findBandCenters(d,prior.map(bandEvidence),before);
+            prior.forEach((band,i)=>centers.set(band,resolved[i]));
+        }
+        const {name,inherited}=nameForNewBand(d,prior);
         const beforeBands=new Set(d.bands);
         if (JSON.stringify(d.scan_region) !== JSON.stringify(scanRegion)) {
             d.scan_region=scanRegion;
             dirty=true;
         }
-        const {added,replaced,skipped}=acceptDetections(d,found,region,replace,laneId);
+        const {added,replaced,skipped,updated}=acceptDetections(d,found,region,replace,laneId,rowId,refreshAutomatic);
+        for (const band of updated) centers.delete(band);
         let named=false;
         const detected=d.bands.filter(b=>!beforeBands.has(b));
-        const bands=sameRow ? [...new Set([...rowBands(d,scanRegion),...detected])] : detected;
+        const bands=sameRow ? [...prior,...detected] : detected;
         if (bands.length) {
-            const rowId=sameRow ? prior.find(b=>b.manual_row_id)?.manual_row_id || d.detection_row_id || crypto.randomUUID() : null;
-            const name=d.pending_row_protein || existingName || imageProtein(d);
-            const inherited=!d.pending_row_protein && name===imageProtein(d)
-                && prior.every(b=>b.protein_name!==name || b.protein_inherited!==false);
+            const newBands=new Set(detected);
             for (const band of bands) {
-                if (rowId && !band.manual_row_id) band.manual_row_id=rowId;
-                if (!band.protein_name && band.protein_inherited!==false) {
+                if (rowId && !band.manual_row_id) {
+                    band.manual_row_id=rowId;
+                    named=true;
+                }
+                if (newBands.has(band) || !band.protein_name && band.protein_inherited!==false) {
                     band.protein_name=name;
                     band.protein_inherited=inherited;
                     named ||= !!name;
                 }
             }
-            if (rowId) d.manual_row_id=d.detection_row_id=rowId;
+            if (rowId) {
+                d.manual_row_id=d.detection_row_id=rowId;
+                rememberRowRegion(d,rowId,region);
+            }
             d.pending_row_protein="";
         }
-        if (added || replaced) {
+        const {changed:equalized,blocked}=singleRow ? equalizeBandSizes(d,bands,middleRectangle(bands),region,centers)
+            : {changed:0,blocked:0};
+        if (added || replaced || equalized) {
             if (found.mask_id) d.mask_ids.push(found.mask_id);
             d.ai.push({...found,parent_lane_id:laneId || null});
             selected=[];
@@ -1198,8 +1525,9 @@ async function detect() {
             commit(action+"并自动定量",before,true);
             document.querySelector('[data-tab="table"]').click();
         } else if (named) commit("设置本排蛋白名",before,true);
-        const note=found.notes?.join(" ") || "";
-        notify(`候选 ${found.bands.length} 个 · 新增 ${added} · 更新 ${replaced} · 跳过 ${skipped}（重叠或泳道归属不明确）${note ? " · "+note : ""}`);
+        const note=[equalized ? tr`统一 ${equalized} 个框` : "",blocked ? tr`有 ${blocked} 个框因锁定未统一` : "",
+            ...(found.notes?.map(localize) || [])].filter(Boolean).join(" · ");
+        notify(tr`候选 ${found.bands.length} 个 · 新增 ${added} · 更新 ${replaced} · 跳过 ${skipped}（重叠或泳道归属不明确）${note ? " · "+note : ""}`);
     } finally {
         busyAI=false;
         draw();
@@ -1217,7 +1545,7 @@ function syncFields() {
     for (const el of $$("[data-norm]")) {
         const value=project.normalization[el.dataset.norm];
         if (el.type==="checkbox") el.checked=el.dataset.norm==="cross_image_position" ? value!==false : !!value;
-        else el.value=value ?? plotDefaults[el.dataset.norm] ?? (el.dataset.norm==="test" ? defaultPlotTest : el.dataset.norm==="plot_mode" ? "single" : "");
+        else el.value=value ?? plotDefaults[el.dataset.norm] ?? (el.dataset.norm==="test" ? defaultPlotTest : el.dataset.norm==="plot_mode" ? "auto" : "");
     }
     if (!d) return;
     $("preview-mode").value=d.display.view;
@@ -1241,7 +1569,7 @@ function queueLiveQuantification(action) {
     if (liveTimer || liveRequest) return;
     const panel=$("live-quantification");
     if (panel.hidden) {
-        panel.textContent="正在更新拖动预览…";
+        panel.textContent=t("正在更新拖动预览…");
         panel.hidden=false;
     }
     liveTimer=setTimeout(async()=>{
@@ -1259,10 +1587,12 @@ function queueLiveQuantification(action) {
             const {rows}=await request;
             if (gesture!==action || doc()!==image) return;
             const affected=rows.filter(row=>action.bands.has(row.band_id));
-            const summaries=affected.slice(0,4).map(row=>
-                `${row.band_label} · ${num(row.corrected_integrated_density)}（${row.measured_area} px²）`);
-            panel.textContent="拖动预览 · 所用校正积分  "+summaries.join("　")
-                +(affected.length>4 ? `　另有 ${affected.length-4} 个条带` : "");
+            const summaries=affected.slice(0,4).map(row=>{
+                const position=[row.row_label,row.band_label].filter(Boolean).join(" / ");
+                return `${position} · ${num(row.corrected_integrated_density)}（${row.measured_area} px²）`;
+            });
+            panel.textContent=t("拖动预览 · 所用校正积分  ")+summaries.join("　")
+                +(affected.length>4 ? tr`　另有 ${affected.length-4} 个条带` : "");
         } catch (error) {
             if (gesture===action) panel.textContent=error.message;
         } finally {
@@ -1323,11 +1653,11 @@ const columns=[["image","图像"],["lane_label","泳道"],["band_label","条带"
     ["saturated_pixel_count","饱和像素"],["saturation_percentage","饱和 %"],["quantification_method","计量区域"]];
 
 function syncResultStatus() {
-    const tableMessage=analyzing ? "正在更新定量结果。当前表格可能仍显示上次的结果。"
-        : measureError ? "定量更新失败。请查看状态栏中的错误。" : results.errors?.length ? "部分图像定量失败，请查看状态栏。"
-        : results.rows.length ? "定量结果已更新" : "";
-    const plotMessage=analyzing || plotPending ? "正在更新表达图和配对结果。"
-        : measureError || plotError ? "表达图更新失败。" : results.rows.length ? "统计与配对结果已更新" : "";
+    const tableMessage=analyzing ? t("正在更新定量结果。当前表格可能仍显示上次的结果。")
+        : measureError ? t("定量更新失败。请查看状态栏中的错误。") : results.errors?.length ? t("部分图像定量失败，请查看状态栏。")
+        : results.rows.length ? t("定量结果已更新") : "";
+    const plotMessage=analyzing || plotPending ? t("正在更新表达图和配对结果。")
+        : measureError || plotError ? t("表达图更新失败。") : results.rows.length ? t("统计与配对结果已更新") : "";
     for (const [id,message] of [["table-update-status",tableMessage],["plot-update-status",plotMessage]]) {
         const element=$(id), hidden=!message || (id==="table-update-status" && $("table").hidden);
         if (element.textContent!==message) element.textContent=message;
@@ -1343,16 +1673,17 @@ function renderResults(force=false) {
     const rows=results.rows;
     const included=new Map(project.images.filter(d=>d.confirmed).map(d=>[d.id,new Set(d.bands.map(b=>b.band_id))]));
     const visibleRows=rows.filter(r=>included.get(r.image_id)?.has(r.band_id));
-    $("table").innerHTML=visibleRows.length ? `<table><thead><tr>${columns.map(([,name])=>"<th>"+name+"</th>").join("")}</tr></thead><tbody>${
-        visibleRows.map(r=>"<tr>"+columns.map(([k])=>"<td>"+(k==="band_label" ?
+    const tableColumns=visibleRows.some(row=>row.row_label) ? [...columns.slice(0,2),["row_label","条带排"],...columns.slice(2)] : columns;
+    $("table").innerHTML=visibleRows.length ? `<table><thead><tr>${tableColumns.map(([,name])=>"<th>"+t(name)+"</th>").join("")}</tr></thead><tbody>${
+        visibleRows.map(r=>"<tr>"+tableColumns.map(([k])=>"<td>"+(k==="band_label" ?
         `<button class="link" data-focus="${esc(r.band_id)}" data-owner="${r.image_id}">${esc(r.band_label)}</button>` :
         typeof r[k]==="number" ? num(r[k]) : esc(r[k]))+"</td>").join("")+"</tr>").join("")}</tbody></table>`
-        : `<p class="placeholder">${analyzing?"正在定量…":"确认当前图像的 ROI 后显示定量结果。"}</p>`;
+        : `<p class="placeholder">${analyzing?t("正在定量…"):t("确认当前图像的 ROI 后显示定量结果。")}</p>`;
     const history=doc()?.history || [];
-    $("history").innerHTML=history.length ? `<table><thead><tr><th>时间</th><th>操作</th><th>ROI</th><th>父泳道</th><th>前 → 后 (x, y, 宽, 高)</th></tr></thead><tbody>${
-        [...history].reverse().flatMap(h=>(h.changes.length ? h.changes : [{}]).map(r=>`<tr><td>${esc(new Date(h.time).toLocaleString())}</td><td>${esc(h.action)}</td><td>${esc(r.roi_id)}</td><td>${esc(r.parent_lane_id)}</td><td>${
+    $("history").innerHTML=history.length ? tr`<table><thead><tr><th>时间</th><th>操作</th><th>ROI</th><th>父泳道</th><th>前 → 后 (x, y, 宽, 高)</th></tr></thead><tbody>${
+        [...history].reverse().flatMap(h=>(h.changes.length ? h.changes : [{}]).map(r=>`<tr><td>${esc(new Date(h.time).toLocaleString(locale()))}</td><td>${esc(localize(h.action))}</td><td>${esc(r.roi_id)}</td><td>${esc(r.parent_lane_id)}</td><td>${
         [r.before,r.after].map(rect=>rect ? Object.values(box(rect)).join(", ") : "—").join(" → ")}</td></tr>`)).join("")}</tbody></table>` :
-        '<p class="placeholder">当前图像暂无编辑记录。</p>';
+        t('<p class="placeholder">当前图像暂无编辑记录。</p>');
     const proteins=new Map(), groups=new Set();
     for (const b of project.images.flatMap(d=>d.bands)) {
         const name=b.protein_name?.trim();
@@ -1366,27 +1697,32 @@ function renderResults(force=false) {
         const select=$("plot-"+role+"-protein");
         const chosen=project.normalization[role]?.trim() || "";
         const fromRows=results.stats[role];
-        const autoLabel=!chosen && fromRows ? "自动 · "+fromRows : "自动";
+        const autoLabel=!chosen && fromRows ? t("自动 · ")+fromRows : t("自动");
         const names=[...proteins.values()].sort((a,b)=>a.localeCompare(b));
         const value=proteins.get(chosen.toLowerCase()) || chosen;
         if (chosen && !proteins.has(chosen.toLowerCase())) names.push(chosen);
         select.replaceChildren(new Option(autoLabel,""),...names.map(name=>new Option(name,name)));
         select.value=value;
     }
-    const multiple=project.normalization.plot_mode==="multiple";
+    const mode=project.normalization.plot_mode ?? "auto";
+    const automatic=mode==="auto";
+    const multiple=(automatic ? results.stats.plot_mode : mode)==="multiple";
+    const display=t(multiple ? "多个目标蛋白合图" : "单个目标蛋白");
+    const dropdown=$("plot-mode");
+    dropdown.querySelector('[value="auto"]').textContent=automatic && results.stats.plot_mode ? t("自动 · ")+display : t("自动");
+    dropdown.value=mode;
     $("plot-target-protein").closest("label").hidden=multiple;
     $("plot-multiple-targets").hidden=!multiple;
     if (multiple) {
-        const explicit=project.normalization.targets;
-        const reference=(project.normalization.reference || results.stats.reference || "").toLowerCase();
-        const names=[...proteins.values()].filter(name=>name.toLowerCase()!==reference);
+        const names=results.stats.available_targets ?? [];
+        const selected=new Set((results.stats.selected_targets ?? []).map(name=>name.toLowerCase()));
         const choices=$("plot-target-checklist");
-        const signature=JSON.stringify([names,explicit]);
+        const signature=JSON.stringify([locale(),names,[...selected]]);
         if (choices.dataset.signature!==signature) {
             choices.dataset.signature=signature;
             choices.innerHTML=names.map(name=>`<label><input type="checkbox" value="${esc(name)}"
-                ${!explicit || explicit.some(value=>value.toLowerCase()===name.toLowerCase())?"checked":""}> ${esc(name)}</label>`).join("")
-                || '<span class="subtle">先给目标条带填写蛋白名。</span>';
+                ${selected.has(name.toLowerCase())?"checked":""}> ${esc(name)}</label>`).join("")
+                || t('<span class="subtle">先给目标条带填写蛋白名。</span>');
         }
     }
     $("group-options").replaceChildren(...[...groups].map(name=>new Option(name,name)));
@@ -1401,18 +1737,18 @@ async function renderPlot() {
     const activeGroups=new Set(panels.flatMap(panel=>panel.groups.map(({group})=>group)));
     renderPlotColors([...new Set([...groupNames(),...activeGroups])].filter(group=>activeGroups.has(group)).map(group=>({group})));
     renderFactorControls();
-    const signature=JSON.stringify([calculateVersion,stats,project.normalization,results.pending,results.errors]);
+    const signature=JSON.stringify([locale(),calculateVersion,stats,project.normalization,results.pending,results.errors]);
     if (container.dataset.signature===signature) return;
     container.dataset.signature=signature;
-    const details=[...(results.errors || []),...(results.pending?.length ? ["待确认 ROI："+results.pending.join("、")] : []),...stats.notes];
-    const notes=details.map(note=>`<p class="result-note">${esc(note)}</p>`).join("");
-    const summarize=stats=>stats.groups.length ? `<table><thead><tr><th>组别</th><th>独立重复数</th><th>均值</th><th>SD</th><th>SEM</th></tr></thead><tbody>${
+    const details=[...(results.errors || []),...(results.pending?.length ? [t("待确认 ROI：")+results.pending.join("、")] : []),...stats.notes];
+    const notes=details.map(note=>`<p class="result-note">${esc(localize(note))}</p>`).join("");
+    const summarize=stats=>stats.groups.length ? tr`<table><thead><tr><th>组别</th><th>独立重复数</th><th>均值</th><th>SD</th><th>SEM</th></tr></thead><tbody>${
         stats.groups.map(g=>`<tr><td>${esc(g.group)}</td><td>${g.n}</td><td>${num(g.mean)}</td><td>${num(g.sd)}</td><td>${num(g.sem)}</td></tr>`).join("")}</tbody></table>` : "";
-    const label='<p class="placeholder">'+(analyzing ? "正在统计…" : details.length ? "暂无可绘制的归一化结果"
-        : "在左侧标注蛋白名并给泳道分组，完成定量后会自动尝试绘图。")+"</p>";
+    const label='<p class="placeholder">'+(analyzing ? t("正在统计…") : details.length ? t("暂无可绘制的归一化结果")
+        : t("在左侧标注蛋白名并给泳道分组，完成定量后会自动尝试绘图。"))+"</p>";
     const report=panels.map((panel,index)=>{
         const heading=stats.panels ? `<h3 class="plot-target-heading">${esc(panel.target)}</h3>` : "";
-        const panelNotes=stats.panels ? panel.notes.map(note=>`<p class="result-note">${esc(note)}</p>`).join("") : "";
+        const panelNotes=stats.panels ? panel.notes.map(note=>`<p class="result-note">${esc(localize(note))}</p>`).join("") : "";
         return heading+renderPairings(panel)+renderPrismData(panel,index)+summarize(panel)+renderSignificance(panel.significance)+panelNotes;
     }).join("");
     const grouped=stats.panels && hasChart ? renderGroupedPrismData(panels) : "";
@@ -1424,21 +1760,21 @@ async function renderPlot() {
     if (!hasChart) return;
     const version=calculateVersion;
     try {
-        const image=await api("/api/export/svg",measurementProject());
+        const image=await api("/api/export/svg?lang="+locale(),measurementProject());
         const source=new DOMParser().parseFromString(await image.text(),"image/svg+xml");
         if (container.dataset.signature!==signature || version!==calculateVersion) return;
-        if (source.documentElement.localName!=="svg") throw new Error("表达图格式无效。");
+        if (source.documentElement.localName!=="svg") throw new Error(t("表达图格式无效。"));
         const chart=document.importNode(source.documentElement,true);
         chart.querySelectorAll("script,foreignObject,style").forEach(node=>node.remove());
         chart.classList.add("chart");
         if (stats.panels) chart.classList.add("chart-multiple");
         chart.setAttribute("role","group");
-        chart.setAttribute("aria-label","生物学重复散点和组均值");
+        chart.setAttribute("aria-label",t("生物学重复散点和组均值"));
         chart.querySelectorAll("g[id^='sample-point-']").forEach(dot=>{
             const sample=sampleForPoint(dot);
             if (sample) {
                 dot.setAttribute("tabindex","0");
-                dot.setAttribute("aria-label",sample.sample+"，"+(sample.sources || []).join("，"));
+                dot.setAttribute("aria-label",[sample.sample,...(sample.sources || []).map(localize)].join(locale()==="en" ? ", " : "，"));
             }
         });
         container.querySelector(".plot-graphic").prepend(chart);
@@ -1448,7 +1784,7 @@ async function renderPlot() {
         container.querySelector(".plot-graphic")?.remove();
         const message=document.createElement("p");
         message.className="result-note";
-        message.textContent="表达图渲染失败："+error.message;
+        message.textContent=t("表达图渲染失败：")+error.message;
         container.prepend(message);
     } finally {
         if (container.dataset.signature===signature && version===calculateVersion) {
@@ -1463,10 +1799,10 @@ function renderPairings(panel) {
     if (!pairs.length) return "";
     const included=pairs.filter(pair=>pair.status==="纳入统计").length;
     const fields=["target","reference","sample","group","method","status"];
-    return `<details class="plot-pairings"><summary>逐泳道配对预览 · ${included}/${pairs.length} 条纳入统计</summary>
+    return tr`<details class="plot-pairings"><summary>逐泳道配对预览 · ${included}/${pairs.length} 条纳入统计</summary>
         <div class="tab-view"><table><thead><tr><th>目标条带</th><th>内参条带</th><th>样品 ID</th><th>组别</th>
         <th>配对方式</th><th>结果</th></tr></thead><tbody>${pairs.map(pair=>
-            "<tr>"+fields.map(field=>`<td>${esc(pair[field] || "—")}</td>`).join("")+"</tr>").join("")}</tbody></table></div></details>`;
+            "<tr>"+fields.map(field=>`<td>${esc((field==="method" || field==="status" ? localize(pair[field]) : pair[field]) || "—")}</td>`).join("")+"</tr>").join("")}</tbody></table></div></details>`;
 }
 
 function prismColumns(stats) {
@@ -1485,8 +1821,8 @@ function renderPrismData(stats,index) {
         return sample ? `<td><span class="plot-data-value" title="${esc(String(sample.value))}">${esc(Number(sample.value.toPrecision(8)))}</span>
             <small>${esc(sample.sample)}</small></td>` : "<td></td>";
     }).join("")+"</tr>").join("");
-    const unit=stats.fold ? "相对对照组倍数" : "目标／内参比值";
-    return `<section class="plot-data" aria-label="作图数据">
+    const unit=stats.fold ? t("相对对照组倍数") : t("目标／内参比值");
+    return tr`<section class="plot-data" aria-label="作图数据">
         <div class="plot-data-toolbar"><h3 >作图数据</h3><span>${unit}</span>
             <button class="compact primary" type="button" data-copy-prism="values" data-prism-index="${index}">复制到 Prism</button>
             <button class="compact" type="button" data-copy-prism="values" data-prism-index="${index}" data-prism-template title="使用已设置分析和图表的 Column .pzfx 项目">用 Prism 模板打开</button>
@@ -1515,7 +1851,7 @@ function renderGroupedPrismData(panels) {
             const value=values.get(group)?.[i];
             return `<td>${value==null ? "" : esc(Number(value.toPrecision(8)))}</td>`;
         }).join("")).join("")+"</tr>").join("");
-    return `<section class="plot-data"><div class="plot-data-toolbar"><h3>多蛋白分组数据</h3>
+    return tr`<section class="plot-data"><div class="plot-data-toolbar"><h3>多蛋白分组数据</h3>
         <button class="compact primary" type="button" data-copy-prism="grouped">复制到 Prism 分组表</button>
         <button class="compact" type="button" data-copy-prism="grouped" data-prism-template title="使用已设置分析和图表的 Grouped .pzfx 项目">用 Prism 模板打开</button>
         <button class="compact" type="button" data-copy-prism="grouped" data-prism-relink>更改 Prism 目录</button></div>
@@ -1536,7 +1872,7 @@ function selectPrismDirectory(directory,message="") {
     dialog.returnValue="";
     browse.onclick=async()=>{
         browse.disabled=true;
-        status.textContent="请在 Windows 文件夹窗口中选择目录。";
+        status.textContent=t("请在 Windows 文件夹窗口中选择目录。");
         try {
             const selected=await api("/api/prism/browse",{});
             if (dialog.open && selected.directory) field.value=selected.directory;
@@ -1562,9 +1898,9 @@ async function openPrismTable(payload,relink,template) {
             body.set("template",template);
         }
         const result=await api("/api/prism/open",body);
-        notify(result.window==="taskbar" ? "项目已在 Prism 打开，请点击任务栏的 Prism 图标。"
-            : result.window==="started" ? "已启动 Prism，请查看任务栏或 Prism 的提示窗口。"
-            : template ? "已用模板在 Prism 打开项目。" : "已复制数据并发送到 Prism。");
+        notify(result.window==="taskbar" ? t("项目已在 Prism 打开，请点击任务栏的 Prism 图标。")
+            : result.window==="started" ? t("已启动 Prism，请查看任务栏或 Prism 的提示窗口。")
+            : template ? t("已用模板在 Prism 打开项目。") : t("已复制数据并发送到 Prism。"));
     };
     const link=await api("/api/prism/status");
     let directory=link.directory;
@@ -1631,12 +1967,12 @@ async function copyPlotText(text) {
         document.body.append(field);
         field.select();
         try {
-            if (!document.execCommand("copy")) throw new Error("浏览器未允许复制到剪贴板。");
+            if (!document.execCommand("copy")) throw new Error(t("浏览器未允许复制到剪贴板。"));
         } finally {
             field.remove();
         }
     }
-    notify("已复制作图数据。");
+    notify(t("已复制作图数据。"));
 }
 
 function sampleForPoint(point) {
@@ -1653,7 +1989,7 @@ function showPointTooltip(event) {
     const sample=point && sampleForPoint(point);
     tooltip.hidden=!sample;
     if (!sample) return;
-    tooltip.textContent=[`${sample.group} · ${sample.sample} · ${num(sample.value)}`,...(sample.sources || [])].join("\n");
+    tooltip.textContent=[`${sample.group} · ${sample.sample} · ${num(sample.value)}`,...(sample.sources || []).map(localize)].join("\n");
     const frame=tooltip.parentElement.getBoundingClientRect();
     const position=point.getBoundingClientRect();
     const x=(event.type==="focusin" ? position.right : event.clientX)-frame.left;
@@ -1669,7 +2005,7 @@ function renderFactorControls() {
     const names=groupNames(), signature=JSON.stringify(names);
     if (field.dataset.groups!==signature) {
         field.dataset.groups=signature;
-        field.innerHTML=names.map(name=>`<div class="plot-factor-entry"><span>${esc(name)}</span>
+        field.innerHTML=names.map(name=>tr`<div class="plot-factor-entry"><span>${esc(name)}</span>
             <input data-factor="a" data-factor-group="${esc(name)}" aria-label="${esc(name)} 的因素 A 水平" placeholder="A 水平">
             <input data-factor="b" data-factor-group="${esc(name)}" aria-label="${esc(name)} 的因素 B 水平" placeholder="B 水平"></div>`).join("");
     }
@@ -1683,15 +2019,15 @@ function renderFactorControls() {
 function renderSignificance(test) {
     if (!test || test.method==="none") return "";
     const pvalue=p=>Number.isFinite(p) ? p.toPrecision(3) : "—";
-    const effects=test.effects.map(effect=>`<p class="result-note">${esc(effect.name)} · ${test.method==="welch"?"t":"F"} = ${num(effect.statistic)}
+    const effects=test.effects.map(effect=>`<p class="result-note">${esc(localize(effect.name))} · ${test.method==="welch"?"t":"F"} = ${num(effect.statistic)}
         · df ${num(effect.df)}${effect.df_error==null ? "" : ", "+num(effect.df_error)}
-        · p = ${pvalue(effect.p)}${effect.effect_size==null ? "" : " · "+(test.method==="two_way"?"偏 η²":"η²")+" = "+num(effect.effect_size)}</p>`).join("");
-    const comparisons=test.comparisons.length ? `<table><thead><tr><th>比较</th><th>均值差</th><th>95% CI</th><th>${test.adjustment?"调整后 ":""}p</th></tr></thead>
+        · p = ${pvalue(effect.p)}${effect.effect_size==null ? "" : " · "+(test.method==="two_way"?t("偏 η²"):"η²")+" = "+num(effect.effect_size)}</p>`).join("");
+    const comparisons=test.comparisons.length ? tr`<table><thead><tr><th>比较</th><th>均值差</th><th>95% CI</th><th>${test.adjustment?t("调整后 "):""}p</th></tr></thead>
         <tbody>${test.comparisons.map(c=>`<tr><td>${esc(c.first)} − ${esc(c.second)}</td><td>${num(c.difference)}</td>
         <td>${num(c.ci_low)} ～ ${num(c.ci_high)}</td><td>${pvalue(c.p)}</td></tr>`).join("")}</tbody></table>` : "";
-    const notes=test.notes.map(note=>`<p class="result-note">${esc(note)}</p>`).join("");
-    const adjustment=test.adjustment ? `<p class="result-note">${esc(test.adjustment)}</p>` : "";
-    return `<details class="plot-statistics" open><summary>${esc(test.label || "统计结果")}</summary>${effects}${adjustment}${comparisons}${notes}</details>`;
+    const notes=test.notes.map(note=>`<p class="result-note">${esc(localize(note))}</p>`).join("");
+    const adjustment=test.adjustment ? `<p class="result-note">${esc(localize(test.adjustment))}</p>` : "";
+    return `<details class="plot-statistics" open><summary>${esc(localize(test.label) || t("统计结果"))}</summary>${effects}${adjustment}${comparisons}${notes}</details>`;
 }
 
 function renderPlotColors(groups) {
@@ -1703,7 +2039,7 @@ function renderPlotColors(groups) {
     const signature=JSON.stringify(names);
     if (container.dataset.groups!==signature) {
         container.dataset.groups=signature;
-        container.innerHTML=names.map(name=>`<div class="plot-group-color">
+        container.innerHTML=names.map(name=>tr`<div class="plot-group-color">
             <span>${esc(name)}</span>
             <input type="color" data-plot-color="${esc(name)}" aria-label="${esc(name)} 颜色">
             <input type="text" class="plot-color-hex" data-plot-color="${esc(name)}"
@@ -1738,16 +2074,23 @@ function renameGroup(old, value) {
     const name=value.trim();
     if (name===old) return;
     const groups=groupNames();
-    if (!name || groups.includes(name)) throw new Error("组名需要非空且唯一。");
+    if (!name || groups.includes(name)) throw new Error(t("组名需要非空且唯一。"));
     project.groups=groups.map(group=>group===old ? name : group);
+    const renameDistribution=distribution=>distribution?.map(group=>group===old ? name : group);
+    if (project.sample_groups) project.sample_groups=renameDistribution(project.sample_groups);
     const renameState=state=>{
         for (const record of [...state.lanes,...state.bands]) if (record.group_name===old) record.group_name=name;
+        if (state.inherited_groups) state.inherited_groups=renameDistribution(state.inherited_groups);
     };
     for (const d of project.images) {
         renameState(d);
         for (const edit of [...d.undo,...d.redo]) {
             renameState(edit.before);
             renameState(edit.after);
+            if (edit.groupChange) {
+                edit.groupChange.before=renameDistribution(edit.groupChange.before);
+                edit.groupChange.after=renameDistribution(edit.groupChange.after);
+            }
         }
     }
     for (const field of ["control","experimental"]) {
@@ -1773,48 +2116,46 @@ function setGroupSize(group,count) {
     const d=doc(), current=d.lanes.filter(l=>laneGroup(d,l)===group);
     const available=d.lanes.filter(l=>!laneGroup(d,l));
     if (!Number.isInteger(count) || count<0 || count>current.length+available.length) {
-        throw new Error(`「${group}」当前最多可分配 ${current.length+available.length} 个样品。可在泳道下拉框调整其他组的样品。`);
+        throw new Error(tr`「${group}」当前最多可分配 ${current.length+available.length} 个样品。可在泳道下拉框调整其他组的样品。`);
     }
     const before=snapshot(d);
     if (count>current.length) available.slice(0,count-current.length).forEach(l=>assignLaneGroup(d,l,group));
     else current.slice(count).forEach(l=>assignLaneGroup(d,l,""));
-    commit("调整 "+group+" 的样品数",before,true);
+    commitLaneDistribution(`调整 ${group} 的样品数`,before);
 }
 
-function balanceGroups(d,groups) {
-    const lanes=[...d.lanes].sort(leftToRight);
-    const size=Math.floor(lanes.length/groups.length);
-    const remainder=lanes.length%groups.length;
-    let start=0;
-    groups.forEach((group,index)=>{
-        const end=start+size+Number(index<remainder);
-        lanes.slice(start,end).forEach(lane=>assignLaneGroup(d,lane,group));
-        start=end;
-    });
+function balancedDistribution(count,groups) {
+    if (!groups.length) return Array(count).fill("");
+    const size=Math.floor(count/groups.length), remainder=count%groups.length;
+    return groups.flatMap((group,index)=>Array(size+Number(index<remainder)).fill(group));
 }
 
 async function removeGroup(name) {
     const groups=groupNames().filter(group=>group!==name);
-    const current=doc();
     const hasAssignment=image=>image && [...image.lanes,...image.bands].some(record=>record.group_name?.trim()===name);
-    const redistribute=hasAssignment(current) && groups.length>0;
+    const redistribute=project.images.some(hasAssignment) && groups.length>0;
     if (project.images.some(hasAssignment)) {
         const effect=redistribute
-            ? "当前图像的样品将按剩余组别重新均分。其他图像中属于该组的样品将变为未分组。"
-            : "属于该组的样品将变为未分组。";
-        if (!await chooseDialog("删除分组",`确定删除「${name}」？${effect}`)) return;
+            ? t("样品将按剩余组别重新均分，并同步到泳道数一致的图像。")
+            : t("属于该组的样品将变为未分组。");
+        if (!await chooseDialog(t("删除分组"),tr`确定删除「${name}」？${effect}`)) return;
     }
+    const clearDistribution=distribution=>distribution.map(group=>group===name ? "" : group);
     const clearGroup=state=>{
         for (const record of [...state.lanes,...state.bands]) {
             if (record.group_name?.trim()===name) record.group_name="";
         }
-        if (state.inherited_groups) state.inherited_groups=state.inherited_groups.map(group=>group===name ? "" : group);
+        if (state.inherited_groups) state.inherited_groups=clearDistribution(state.inherited_groups);
     };
     for (const image of project.images) {
         clearGroup(image);
         for (const edit of [...image.undo,...image.redo]) {
             clearGroup(edit.before);
             clearGroup(edit.after);
+            if (edit.groupChange) {
+                edit.groupChange.before=clearDistribution(edit.groupChange.before);
+                edit.groupChange.after=clearDistribution(edit.groupChange.after);
+            }
         }
     }
     project.groups=groups;
@@ -1824,7 +2165,10 @@ async function removeGroup(name) {
     }
     if (settings.colors) delete settings.colors[name];
     if (settings.factors) delete settings.factors[name];
-    if (redistribute) balanceGroups(current,groups);
+    if (project.sample_groups || redistribute) {
+        const count=project.sample_groups?.length || Math.max(0,...project.images.map(image=>image.lanes.length));
+        setSampleDistribution(redistribute ? balancedDistribution(count,groups) : clearDistribution(project.sample_groups));
+    }
     dirty=true;
     syncFields();
     draw();
@@ -1849,13 +2193,13 @@ $("save").onclick=handle(async()=>{
     const payload=JSON.stringify(project);
     download(await api("/api/project/save",JSON.parse(payload)),"WB-Studio.wbproj");
     if (payload===JSON.stringify(project)) dirty=false;
-    notify("项目已下载。可用「打开项目」恢复图像、ROI 和历史。");
+    notify(t("项目已下载。可用「打开项目」恢复图像、ROI 和历史。"));
 });
 $("open-file").addEventListener("change",handle(async({target})=>{
     const file=target.files[0];
     target.value="";
     if (!file) return;
-    if (dirty && !await chooseDialog("打开其他项目","当前项目有未保存的修改。继续打开？")) return;
+    if (dirty && !await chooseDialog(t("打开其他项目"),t("当前项目有未保存的修改。继续打开？"))) return;
     const loaded=await api("/api/project/open",fileBody(file));
     ++calculateVersion;
     clearTimeout(calculateTimer);
@@ -1863,9 +2207,12 @@ $("open-file").addEventListener("change",handle(async({target})=>{
     measureError=plotError=plotPending=false;
     dirty=false;
     project=loaded.state;
+    project.normalization.plot_mode ??= "auto";
     results=loaded.results;
+    dirty=restoreLegacySampleDistribution();
     switchImage(Math.max(0,Math.min(project.active,project.images.length-1)));
-    notify("已恢复项目。");
+    if (dirty) scheduleMeasure();
+    notify(t("已恢复项目。"));
 }));
 for (const kind of ["select","manual","region"]) $("mode-"+kind).onclick=()=>setMode(kind);
 $("manual-draw-type").onchange=()=>{
@@ -1911,18 +2258,23 @@ $("mask-radius").onchange=({target})=>{
 $("add-lane-group").onclick=()=>{
     const groups=groupNames();
     let i=1;
-    while (groups.includes("组 "+i)) i++;
-    groups.push("组 "+i);
+    while (groups.includes("组 "+i) || groups.includes("Group "+i)) i++;
+    groups.push(tr`组 ${i}`);
     project.groups=groups;
     dirty=true;
     const d=doc();
-    let committed=false;
-    if (d?.lanes.length) {
+    if (d) {
+        const reference=project.images.reduce((widest,image)=>image.lanes.length>widest.lanes.length ? image : widest,d);
         const before=snapshot(d);
-        balanceGroups(d,groups);
-        committed=commit("均分当前图像的样品",before,true);
+        const prior=project.sample_groups?.length ? project.sample_groups : laneAssignments(reference);
+        const next=balancedDistribution(prior.length,groups);
+        setSampleDistribution(next);
+        const change=JSON.stringify(prior)===JSON.stringify(next) ? null : {before:prior,after:next};
+        if (!commit("均分项目的样品",before,true,change)) renderTree();
+    } else {
+        setSampleDistribution([]);
+        renderTree();
     }
-    if (!committed) renderTree();
     const input=$("sample-group-list").lastElementChild.querySelector("[data-group-name]");
     input.focus();
     input.select();
@@ -1940,38 +2292,33 @@ $("sample-group-list").onclick=handle(({target})=>{
     const button=target.closest("[data-remove-group]");
     if (button) return removeGroup(button.dataset.removeGroup);
 });
-$("edit-row-protein").onclick=()=>{
-    const field=$("row-protein-override-field");
-    field.hidden=!field.hidden;
-    if (!field.hidden) {
-        syncBatchFields(doc());
-        $("row-protein-override").focus();
-    }
-};
-$("row-protein-override").onchange=({target})=>{
-    if (!doc()) return;
-    const d=doc(), name=target.value.trim(), bands=proteinRow(d);
-    if (!bands.length) {
-        d.pending_row_protein=name;
-        dirty=true;
-        if (name) notify("已填写下一排蛋白名。框选这排条带后自动应用。");
-        return;
-    }
+function renameProteinRow(d,bands,name) {
     const before=snapshot(d);
-    d.pending_row_protein="";
-    const rowId=bands.find(b=>b.manual_row_id)?.manual_row_id || crypto.randomUUID();
+    const rowId=bands[0].manual_row_id || crypto.randomUUID();
     d.manual_row_id=rowId;
+    if (d.detection_row_id===rowId) d.pending_row_protein="";
     for (const band of bands) {
-        band.protein_name=name || imageProtein(d);
-        band.protein_inherited=!name;
+        band.protein_name=name;
+        band.protein_inherited=false;
         band.manual_row_id=rowId;
     }
     commit("设置本排蛋白名",before,true);
-};
-$("row-protein-override").onkeydown=event=>{
-    if (event.key==="Enter") {
-        event.target.blur();
+}
+
+$("protein-row-list").onchange=({target})=>{
+    const d=doc(), id=target.dataset.proteinRow;
+    if (!d) return;
+    if (target.hasAttribute("data-pending-protein")) {
+        d.pending_row_protein=target.value.trim();
+        dirty=true;
+        return;
     }
+    if (id===undefined) return;
+    const bands=d.bands.filter(b=>(b.manual_row_id || "")===id);
+    if (bands.length) renameProteinRow(d,bands,target.value.trim());
+};
+$("protein-row-list").onkeydown=event=>{
+    if (event.key==="Enter") event.target.blur();
 };
 $("lane-sample-names").onchange=({target})=>{
     const d=doc();
@@ -1979,7 +2326,7 @@ $("lane-sample-names").onchange=({target})=>{
     const input=target.value.trim(), count=d.lanes.length;
     const values=input ? input.split(/\r?\n|[,，、]/).map(value=>value.trim()) : Array(count).fill("");
     if (values.length!==count) {
-        notify(`当前图像有 ${count} 条泳道，需按从左到右填写 ${count} 个样品 ID。`,true);
+        notify(tr`当前图像有 ${count} 条泳道，需按从左到右填写 ${count} 个样品 ID。`,true);
         syncBatchFields(d);
         return;
     }
@@ -2016,7 +2363,7 @@ $("images").onclick=handle(async({target})=>{
     }
     if (remove) {
         const d=project.images[Number(remove.dataset.deleteImage)];
-        if (!await chooseDialog("移除图像",`从当前项目移除「${d.name}」及其 ROI 和定量记录？原始文件会保留。`)) return;
+        if (!await chooseDialog(t("移除图像"),tr`从当前项目移除「${d.name}」及其 ROI 和定量记录？原始文件会保留。`)) return;
         const active=doc(), index=project.images.indexOf(d);
         project.images.splice(index,1);
         dirty=true;
@@ -2045,7 +2392,7 @@ $("roi-tree").onchange=({target})=>{
     const {laneGroup:group}=target.dataset;
     if (group!==undefined) {
         assignLaneGroup(d,d.lanes.find(l=>l.lane_id===group),target.value);
-        commit("设置泳道分组",before,true);
+        commitLaneDistribution("设置泳道分组",before);
     }
 };
 $("selection").onchange=({target})=>{
@@ -2080,7 +2427,7 @@ $("constrain").onchange=({target})=>{
     const before=snapshot(doc());
     if (target.checked && doc().bands.some(b=>!within(b,laneFor(b)))) {
         target.checked=false;
-        notify("有条带超出父泳道。请先调整位置或更改归属。",true);
+        notify(t("有条带超出父泳道。请先调整位置或更改归属。"),true);
         return;
     }
     doc().constrain=target.checked;
@@ -2091,9 +2438,23 @@ $("confirm-roi").onclick=()=>{
     doc().confirmed=true;
     doc().confirmation_source="Manual";
     commit("确认 ROI",before,true);
-    notify("ROI 已确认，正在按当前背景与定量设置计算。");
+    notify(t("ROI 已确认，正在按当前背景与定量设置计算。"));
 };
-$("detect").onclick=handle(detect);
+$("detect").onclick=handle(()=>detect(true));
+$("equalize-row").onclick=handle(async ()=>{
+    const d=doc();
+    if (!d || busyAI) return;
+    const bands=rowForEqualization(d), template=middleRectangle(bands);
+    if (!template) return;
+    const before=snapshot(d);
+    const {width,height}=template;
+    const resolved=await findBandCenters(d,bands.map(bandEvidence),before);
+    const centers=new Map(bands.map((band,i)=>[band,resolved[i]]));
+    const {changed,blocked}=equalizeBandSizes(d,bands,template,d.row_regions?.[bands[0].manual_row_id],centers);
+    if (changed) commit("统一本排条带框",before,true);
+    notify(tr`本排模板 ${width} × ${height} px · 更新 ${changed} 个框`
+        +(blocked ? tr` · ${blocked} 个因锁定未更新` : ""));
+});
 $("detect-lane").onclick=()=>{
     const lane=selection().find(r=>r.lane_id);
     if (lane) setRegion(lane,lane.lane_id);
@@ -2130,7 +2491,7 @@ for (const field of $$("[data-setting]")) field.onchange=handle(()=>{
     if ((key==="radius" && (!Number.isInteger(value)||value<1||value>150)) ||
         (key==="ceiling" && value!==null && (!Number.isInteger(value)||value<1||value>=2**doc().meta.bits))) {
         syncFields();
-        throw new Error("背景半径或强度上限超出允许范围。");
+        throw new Error(t("背景半径或强度上限超出允许范围。"));
     }
     doc().settings[key]=value;
     doc().history.push({action:"修改定量参数 · "+key,time:new Date().toISOString(),changes:[]});
@@ -2145,7 +2506,7 @@ for (const [id,key] of Object.entries({"preview-mode":"view","display-low":"low"
         const next={...doc().display,[key]:value};
         if (next.low<0 || next.high>100 || next.low>=next.high) {
             syncFields();
-            throw new Error("预览百分位须介于 0 与 100 且低值小于高值。");
+            throw new Error(t("预览百分位须介于 0 与 100 且低值小于高值。"));
         }
         doc().display=next;
         dirty=true;
@@ -2154,6 +2515,7 @@ for (const [id,key] of Object.entries({"preview-mode":"view","display-low":"low"
 }
 for (const field of $$("[data-norm]")) field.onchange=()=>{
     project.normalization[field.dataset.norm]=field.type==="checkbox" ? field.checked : field.value.trim();
+    if (field.dataset.norm==="plot_mode") project.normalization.plot_mode_manual=field.value!=="auto";
     dirty=true;
     if (field.dataset.norm in plotDefaults) renderPlot();
     else scheduleMeasure();
@@ -2164,7 +2526,7 @@ $("plot-colors").onchange=({target})=>{
     const [picker,hex]=target.parentElement.querySelectorAll("input");
     if (!hexColor.test(value)) {
         hex.value=picker.value;
-        notify("请输入六位 HEX 颜色代码，例如 #2A6FBB。",true);
+        notify(t("请输入六位 HEX 颜色代码，例如 #2A6FBB。"),true);
         return;
     }
     hex.value=value;
@@ -2192,7 +2554,10 @@ $("plot-factor-levels").onchange=({target})=>{
     scheduleMeasure();
 };
 $("plot-target-checklist").onchange=()=>{
+    project.normalization.plot_mode="multiple";
+    project.normalization.plot_mode_manual=true;
     project.normalization.targets=[...$("plot-target-checklist").querySelectorAll("input:checked")].map(input=>input.value);
+    $("plot-mode").value="multiple";
     dirty=true;
     scheduleMeasure();
 };
@@ -2220,7 +2585,7 @@ for (const event of ["pointerleave","focusout"]) {
 }
 for (const button of $$("[data-export]")) button.onclick=handle(async()=>{
     const kind=button.dataset.export;
-    download(await api("/api/export/"+kind,kind==="fields" ? {} : measurementProject()),
+    download(await api("/api/export/"+kind+"?lang="+locale(),kind==="fields" ? {} : measurementProject()),
         kind==="fields" ? "WB-fields.csv" : "WB-analysis."+kind);
 });
 for (const tab of $$("[data-tab]")) tab.onclick=()=>{
@@ -2229,7 +2594,7 @@ for (const tab of $$("[data-tab]")) tab.onclick=()=>{
         $(button.dataset.tab).hidden=button!==tab;
     }
     syncResultStatus();
-    if (tab.dataset.tab==="plot") renderPlot();
+    if (tab.dataset.tab==="plot") renderResults();
 };
 svg.addEventListener("pointerdown",down);
 svg.addEventListener("pointermove",move);
@@ -2284,9 +2649,18 @@ window.addEventListener("keyup",event=>{if(event.key===" ") releaseSpace();});
 window.addEventListener("blur",releaseSpace);
 window.addEventListener("beforeunload",event=>{if(dirty){event.preventDefault();event.returnValue="";}});
 api("/api/status").then(status=>{
-    $("model-status").textContent=status.model ? "GelGenie 就绪" : "缺少模型权重";
+    modelAvailable=status.model;
+    renderModelStatus();
     defaultPlotColors=status.plot_colors || [];
     if (!$("plot").hidden) renderPlotColors(results.stats.groups);
 }).catch(fail);
+function renderModelStatus() {
+    if (modelAvailable!==undefined) $("model-status").textContent=modelAvailable ? t("GelGenie 就绪") : t("缺少模型权重");
+}
+onLanguageChange(()=>{
+    notify(t("就绪"));
+    renderModelStatus();
+    draw();
+});
 syncFields();
 draw();

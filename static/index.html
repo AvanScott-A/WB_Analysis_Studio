@@ -12,6 +12,7 @@
   <header class="app-header">
     <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>WB Analysis Studio</strong><small>Western blot 定量工作台</small></div></div>
     <div class="project-actions">
+      <select id="studio-language" class="language-switch" aria-label="界面语言"><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option></select>
       <label class="button" for="open-file">打开项目</label><input hidden id="open-file" type="file" accept=".wbproj">
       <button id="save" class="primary">保存项目</button>
     </div>
@@ -27,9 +28,7 @@
       <section class="panel roi-panel">
         <div class="panel-title"><h2>条带（蛋白）名称与分组</h2></div>
         <div class="sample-workflow">
-          <label class="field">本排蛋白名<input id="row-protein-name" readonly title="默认使用图像名称"></label>
-          <label class="field" id="row-protein-override-field" hidden>单排蛋白名<input id="row-protein-override" list="protein-options" placeholder="留空使用图像名"></label>
-          <button type="button" class="compact" id="edit-row-protein">单独设置一排蛋白名</button>
+          <div id="protein-row-list" class="protein-row-list"></div>
           <label class="field">样品 ID（按泳道从左到右）
             <textarea id="lane-sample-names" rows="2" placeholder="例如 S01, S02, S03"></textarea>
           </label>
@@ -56,7 +55,7 @@
           <select id="manual-draw-type">
             <option value="nested">条带（单框）</option>
             <option value="lane">仅画泳道</option>
-            <option value="band">给已有泳道添加条带</option>
+            <option value="band">画条带／补漏</option>
           </select>
           <label id="manual-lane-settings" for="manual-lane-count"><span id="manual-count-label">条带数</span>
             <input id="manual-lane-count" type="number" min="1" max="100" step="1" value="1" required>
@@ -101,7 +100,7 @@
           <p id="plot-update-status" class="result-note" role="status" hidden></p>
           <div class="plot-controls">
             <div class="plot-fields">
-              <label class="field">显示方式<select id="plot-mode" data-norm="plot_mode"><option value="single">单个目标蛋白</option><option value="multiple">多个目标蛋白合图</option></select></label>
+              <label class="field">显示方式<select id="plot-mode" data-norm="plot_mode"><option value="auto">自动</option><option value="single">单个目标蛋白</option><option value="multiple">多个目标蛋白合图</option></select></label>
               <label class="field">表达图目标<select id="plot-target-protein" data-norm="target"><option value="">自动</option></select></label>
               <label class="field">内参蛋白<select id="plot-reference-protein" data-norm="reference"><option value="">自动</option></select></label>
               <label class="field">图形形式<select id="plot-type" data-norm="chart_type"><option value="points">散点图</option><option value="bars">柱状图＋散点</option><option value="box">箱线图＋散点</option></select></label>
@@ -133,6 +132,7 @@
         <div class="panel-title"><h2>识别与编辑</h2><span id="model-status" class="subtle"></span></div>
         <div class="panel-body">
           <div class="row"><button id="detect" class="primary">重新识别区域</button><button id="detect-lane" title="将所选泳道设为 AI 检测区域">使用选中泳道</button></div>
+          <button id="equalize-row" type="button" title="以本排面积居中的 Band 框为模板，统一同排框的长和宽">统一本排条带框</button>
           <p id="detect-region-info" class="subtle region-info"></p>
           <label class="field">识别方式<select id="detect-method"><option value="hybrid">单排自动识别</option><option value="gelgenie">仅 GelGenie 分割</option><option value="profile">仅原图强度补检</option></select></label>
           <p id="profile-help" class="subtle region-info">框住同一蛋白的一排条带。松手后自动定位行高并识别。</p>
@@ -192,11 +192,11 @@
   </main>
   <footer>
     <div class="statusbar"><span id="status" role="status">就绪</span><span>滚轮缩放 · 空格拖动 · Shift 多选</span></div>
-    <div class="studio-credits">
-      <p class="studio-signature">开发署名 <strong>Avan Scott</strong></p>
+    <div class="studio-credits" lang="en">
+      <p class="studio-signature">Developed by <strong>Avan Scott</strong></p>
       <div>
-        <p><strong>开源项目与组件</strong> GelGenie Universal（条带分割模型）、ONNX Runtime（推理）、NumPy、SciPy、scikit-image（图像分析与定量）、Pillow、tifffile、imagecodecs（图像读写）、Matplotlib（绘图）、Flask（Web 服务）</p>
-        <p><strong>参考与集成</strong> ImageJ（背景扣除工作流）、Bizard（表达图样式）；可与 GraphPad Prism、Microsoft PowerPoint 联动，轻量桌面版使用 Microsoft WebView2。</p>
+        <p><strong>Open-source projects and libraries</strong> GelGenie Universal (band segmentation), ONNX Runtime (inference), NumPy, SciPy and scikit-image (image analysis and quantification), Pillow, tifffile and imagecodecs (image I/O), Matplotlib (plotting), and Flask (web server).</p>
+        <p><strong>References and integrations</strong> ImageJ (background subtraction workflow) and Bizard (expression plot design). Studio integrates with GraphPad Prism and Microsoft PowerPoint. The lightweight desktop edition uses Microsoft WebView2.</p>
       </div>
     </div>
   </footer>

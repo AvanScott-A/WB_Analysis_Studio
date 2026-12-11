@@ -20,7 +20,8 @@ from PIL import Image
 import tifffile
 from werkzeug.serving import make_server
 
-from band_profile import band_rectangles, hybrid_row, row_rectangles, single_row_bounds, tighten_vertical_bounds
+from band_profile import (band_rectangles, band_signal_center, hybrid_row, row_rectangles, single_row_bounds,
+                          standardize_band_rectangles, tighten_vertical_bounds)
 from blot_powerpoint import export_powerpoint
 from expression_tests import inference
 from exports import PLOT_COLORS, QUANTIFICATION_FIELDS, charts, field_guide, quantification_rows, workbook
@@ -28,7 +29,7 @@ from gelgenie import MODEL, MODEL_SHA, group_lanes, rectangles, segment
 from imaging import DEFAULT_BACKGROUND_RADIUS, channel, estimate, preview_png, read_image, signal, suggest_polarity
 from mask_adjustment import adjusted_region, mask_bounds
 from prism_bridge import PrismInstallationError, desktop_job, open_prism, saved_installation, suggested_installation
-from quant import bounds, lane_layout, local_means, measure, normalize, validate
+from quant import bounds, is_reference_name, lane_layout, local_means, measure, normalize, validate
 
 
 app = Flask(__name__, static_url_path="/static")
@@ -102,26 +103,40 @@ def calculate(data):
             name = str(record.get("group_name") or "").strip()
             if name:
                 group_order.append(name)
-    expression = normalize(rows, settings, layouts, group_order)
+    proteins = {}
+    for row in rows:
+        name = row.get("protein_name", "").strip()
+        if name:
+            proteins.setdefault(name.casefold(), name)
+    requested_mode = settings.get("plot_mode", "single")
+    automatic = requested_mode == "auto"
+    manual_reference = (settings.get("reference") or "").strip().casefold()
+    targets = {key:name for key,name in proteins.items() if key != manual_reference and not is_reference_name(name)}
+    effective_mode = ("multiple" if len(targets)>1 else "single") if automatic else requested_mode
+    config = settings
+    if automatic and targets:
+        first_target = min(targets.values(), key=str.casefold)
+        config = {**settings, "target":first_target if effective_mode=="multiple" else settings.get("target") or first_target}
+    automatic_targets = list(targets.values()) if automatic else None
+    expression = normalize(rows, config, layouts, group_order, automatic_targets=automatic_targets)
     expression["significance"] = inference(expression,settings)
-    if settings.get("plot_mode") == "multiple":
-        reference = expression.get("reference") or settings.get("reference", "")
-        proteins = {}
-        for row in rows:
-            name = row.get("protein_name", "").strip()
-            if name and name.casefold() != reference.casefold():
-                proteins.setdefault(name.casefold(), name)
-        requested = settings.get("targets")
+    expression["plot_mode"] = effective_mode
+    reference = expression.get("reference") or settings.get("reference", "")
+    targets.pop(reference.casefold(), None)
+    chosen = targets
+    if effective_mode == "multiple":
+        requested = None if automatic else settings.get("targets")
         if isinstance(requested,list):
-            chosen = {name.casefold() for name in requested if isinstance(name,str)}
-            proteins = {key:name for key,name in proteins.items() if key in chosen}
+            keys = {name.casefold() for name in requested if isinstance(name,str)} - {reference.casefold()}
+            chosen = {key:name for key,name in proteins.items() if key in keys}
         def make_panels(ratio_only=False):
             panels = []
-            for target in proteins.values():
-                config = {**settings, "target": target, "reference": reference}
-                panel = normalize(rows, config, layouts, group_order, ratio_only=ratio_only)
+            for target in chosen.values():
+                panel_config = {**settings, "target": target, "reference": reference}
+                panel = normalize(rows, panel_config, layouts, group_order, ratio_only=ratio_only,
+                                  automatic_targets=automatic_targets)
                 panel.setdefault("target", target)
-                panel["significance"] = inference(panel, config)
+                panel["significance"] = inference(panel, panel_config)
                 panels.append(panel)
             return panels
 
@@ -133,6 +148,8 @@ def calculate(data):
                     panel["notes"].append("部分蛋白缺少有效对照，合图统一使用目标／内参比值。")
         expression["panels"] = panels
         expression["group_order"] = group_order
+    expression["available_targets"] = list({**targets, **chosen}.values())
+    expression["selected_targets"] = list(chosen.values())
     return dict(rows=rows,stats=expression,pending=pending,errors=errors)
 
 
@@ -358,7 +375,8 @@ def detect():
     method = data.get("method", "hybrid")
     if method not in ("hybrid", "profile", "gelgenie"):
         raise ValueError("检测方式无效。")
-    crop = signal(raw[y:bottom, x:right], ceiling, cfg["polarity"])
+    region_signal = signal(raw[y:bottom, x:right], ceiling, cfg["polarity"])
+    crop = region_signal
     if method != "gelgenie":
         top, end = single_row_bounds(crop)
         crop = crop[top:end]
@@ -387,24 +405,53 @@ def detect():
     if not bands:
         raise ValueError("框内未找到符合面积条件的候选。请检查极性并留出上下背景，也可手动补框。")
     tighten_vertical_bounds(crop, bands, labeled)
+    lanes = group_lanes(bands, right-x, scan_bottom-scan_top)
+    for band in bands:
+        center = band_signal_center(region_signal, {**band, "y": band["y"]+top})
+        band["signal_center"] = {"x": center["x"], "y": center["y"]-top} if center else None
+    row_count = standardize_band_rectangles(bands, right-x, bottom-y, single_row=method!="gelgenie", top=-top)
     mask_labels = [b["mask_label"] for b in bands if "mask_label" in b]
     if mask_labels:
         key = uuid4().hex
         full = np.zeros((h, w), np.int32)
         full[scan_top:scan_bottom, x:right] = np.where(np.isin(labeled,mask_labels), labeled, 0)
         np.save(path_for(key, ".npy"), full, allow_pickle=False)
-    lanes = group_lanes(bands, right-x, scan_bottom-scan_top)
     for lane in lanes:
-        lane["x"] += x
-        lane["y"] += scan_top
+        left = min(lane["x"], *(b["x"] for b in lane["bands"]))
+        top = min(lane["y"], *(b["y"] for b in lane["bands"]))
+        end = max(lane["x"]+lane["width"], *(b["x"]+b["width"] for b in lane["bands"]))
+        bottom = max(lane["y"]+lane["height"], *(b["y"]+b["height"] for b in lane["bands"]))
+        lane.update(x=left+x, y=top+scan_top, width=end-left, height=bottom-top)
     for band in bands:
         band["x"] += x
         band["y"] += scan_top
+        band["detected_rect"]["x"] += x
+        band["detected_rect"]["y"] += scan_top
+        if center := band["signal_center"]:
+            center["x"] += x
+            center["y"] += scan_top
         if "mask_label" in band:
             band["mask_id"] = key
     return jsonify(lanes=lanes, bands=bands, region=region, scan_region=scan_region, minimum=minimum, mask_id=key,
-                   method=method, notes=notes, model="GelGenie Universal Dec 2023" if key else None,
+                   method=method, row_count=row_count, notes=notes, model="GelGenie Universal Dec 2023" if key else None,
                    sha256=MODEL_SHA if key else None, settings=cfg, timestamp=datetime.now(timezone.utc).isoformat())
+
+
+@app.post("/api/band-centers")
+def band_centers():
+    data = request.get_json()
+    cfg = data["settings"]
+    raw = channel(asset(data["id"], ".image"), cfg["channel"])
+    polarity = cfg["polarity"]
+    if polarity not in ("dark", "light"):
+        raise ValueError("请选择亮条带或暗条带。")
+    h, w = raw.shape
+    centers = []
+    for rect in data["rectangles"]:
+        x, y, right, bottom = bounds(rect, w, h)
+        centers.append(band_signal_center(raw, dict(x=x, y=y, width=right-x, height=bottom-y),
+                                          dark=polarity=="dark"))
+    return jsonify(centers=centers)
 
 
 @app.post("/api/measure")
@@ -417,7 +464,7 @@ def measurement_preview():
     doc = request.get_json()
     rows = measure_image({**doc, "confirmed": True})
     return jsonify(rows=[{key: row[key] for key in (
-        "band_id", "parent_lane_id", "band_label", "measured_area", "corrected_integrated_density"
+        "band_id", "parent_lane_id", "band_label", "row_label", "measured_area", "corrected_integrated_density"
     )} for row in rows])
 
 
@@ -433,8 +480,10 @@ def csv_bytes(rows, columns):
 
 @app.post("/api/export/<kind>")
 def export(kind):
+    language = request.args.get("lang")
     if kind == "fields":
-        return attachment(csv_bytes(field_guide(), ("字段", "含义")), "WB-fields.csv", "text/csv")
+        guide = field_guide(language)
+        return attachment(csv_bytes(guide, tuple(guide[0])), "WB-fields.csv", "text/csv")
     data = request.get_json()
     results = calculate(data)
     if results["errors"]:
@@ -444,11 +493,13 @@ def export(kind):
         return attachment(csv_bytes(quantification_rows(results["rows"]), QUANTIFICATION_FIELDS),
                           "WB-quantification.csv", "text/csv")
     if kind == "xlsx":
-        data = workbook({"Quantification":quantification_rows(results["rows"]), "参数说明":field_guide()})
+        title = "Field guide" if language=="en" else "参数说明"
+        data = workbook({"Quantification":quantification_rows(results["rows"]), title:field_guide(language)})
         return attachment(data, "WB-analysis.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     if kind in ("svg","png","pdf"):
         mime = {"svg":"image/svg+xml","png":"image/png","pdf":"application/pdf"}[kind]
-        return attachment(charts(stats, data.get("normalization",{}), kind), "WB-expression."+kind, mime)
+        language = "zh-CN" if language=="zh-CN" else "en"
+        return attachment(charts(stats, data.get("normalization",{}), kind, language), "WB-expression."+kind, mime)
     raise ValueError("不支持此导出格式。")
 
 
@@ -490,6 +541,8 @@ def load():
             normalization["cross_image"] = True
         normalization.setdefault("automatic_roles",True)
         normalization.setdefault("cross_image",True)
+        if not normalization.get("plot_mode") or normalization["plot_mode"]=="single" and not normalization.get("plot_mode_manual"):
+            normalization["plot_mode"] = "auto"
         created = []
         mapped = {}
         def import_asset(key, ext):
@@ -526,6 +579,7 @@ def load():
                         raise ValueError("Mask 尺寸或数据类型与图像不符。")
                 validate(doc, props["width"], props["height"])
                 repair_legacy_proteins(doc)
+                restore_legacy_row_regions(doc)
             results = calculate(state)
         except Exception:
             for path in created:
@@ -574,6 +628,31 @@ def repair_legacy_proteins(doc):
             if not band.get("manual_row_id"):
                 band["manual_row_id"] = marker
         doc["detection_row_id"] = marker
+
+
+def restore_legacy_row_regions(doc):
+    """Recover row crops from saved single-row detections without changing protein names."""
+    if "row_regions" in doc:
+        return
+    regions = doc["row_regions"] = {}
+    for run in reversed(doc.get("ai", [])):
+        if run.get("parent_lane_id") or run.get("method") not in ("profile", "hybrid"):
+            continue
+        crop = run.get("region")
+        scan = run.get("scan_region") or crop
+        if not crop or not scan:
+            continue
+        members = [band for band in doc["bands"]
+                   if scan["x"] <= band["x"] + band["width"]/2 < scan["x"] + scan["width"]
+                   and scan["y"] <= band["y"] + band["height"]/2 < scan["y"] + scan["height"]]
+        identifiers = {band["manual_row_id"] for band in members if band.get("manual_row_id")}
+        if not members or len(identifiers)>1:
+            continue
+        row_id = next(iter(identifiers), None) or uuid4().hex
+        regions.setdefault(row_id, crop)
+        for band in members:
+            if not band.get("manual_row_id"):
+                band["manual_row_id"] = row_id
 
 
 if __name__ == "__main__":

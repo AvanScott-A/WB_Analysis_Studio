@@ -5,6 +5,8 @@
 .studio-credits p{margin:0}
 .studio-credits strong{color:var(--ink)}
 .studio-signature strong{font-size:13px}
+.language-switch{border:1px solid var(--line);border-radius:6px;background:var(--white);color:var(--ink);min-height:32px;padding:3px 7px;font:inherit}
+html[lang=en] :is(.sidebar,.inspector,.blot-sidebar) button{white-space:normal;overflow-wrap:anywhere}
 :root{color-scheme:light;--paper:#f4f6f8;--white:#fff;--line:#dce3e9;--soft:#eaf0f3;--ink:#1b2937;--mute:#475f72;--brand:#146b68;--brand-dark:#0e5552;--lane:#54a9ff;--band:#51e29b;--active:#ffad61;font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:13px;color:var(--ink)}
 *{box-sizing:border-box}body{margin:0;background:var(--paper);min-width:760px}button,input,select{font:inherit}button,.button{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 10px;border-radius:6px;cursor:pointer;gap:5px;white-space:nowrap;min-height:32px;text-decoration:none}button:hover,.button:hover{background:#eef5f5;border-color:#abc6c5}button:disabled{opacity:.47;cursor:default}button:focus-visible,.button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #299e99;outline-offset:2px}.primary{background:var(--brand);border-color:var(--brand);color:#fff}.primary:hover{background:var(--brand-dark);color:#fff}.compact{min-height:27px;padding:3px 8px}
 .app-header{height:69px;border-bottom:1px solid var(--line);background:#fff;display:flex;justify-content:space-between;align-items:center;padding:0 22px}.brand{display:flex;align-items:center;gap:12px}.brand strong{font-size:19px;letter-spacing:-.35px}.brand small{display:block;margin-top:2px;color:var(--mute);font-size:11px}.brand-icon{height:35px;width:35px;border-radius:9px;background:#156d69;display:grid;justify-items:center;align-content:center;gap:4px}.brand-icon i{height:2px;width:16px;border-radius:3px;background:#e4faf5}.brand-icon i:nth-child(2){width:10px;margin-right:6px}.brand-icon i:nth-child(3){width:13px;margin-left:3px}.project-actions,.row,.button-group,.viewer-footer,.tabs{display:flex;align-items:center;gap:6px}
@@ -52,8 +54,8 @@ dialog{max-width:min(440px,90vw);border:1px solid var(--line);border-radius:10px
 .panel-body button,.sample-workflow button,.toolbar button,.manual-roi-settings select{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .background-details summary{font-size:12px;padding:6px 0}
 .background-fields{display:grid;gap:9px;padding-top:9px}
-#row-protein-name[readonly]{background:#f3f7f8}
-#edit-row-protein{justify-self:start}
+.protein-row-list{display:grid;gap:6px}
+.protein-row-list:empty{display:none}
 .sample-group-row{grid-template-columns:minmax(0,1fr) 43px 26px}
 .sample-group-row [data-remove-group]{padding:0;min-height:26px;font-size:16px;color:var(--mute)}
 .sample-group-row [data-remove-group]:hover{color:#993333;background:#fff0ee;border-color:#ebb8b1}

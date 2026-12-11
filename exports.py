@@ -54,8 +54,38 @@ def quantification_rows(rows):
     return [{field:row.get(field) for field in QUANTIFICATION_FIELDS} for row in rows]
 
 
-def field_guide():
-    return [{"字段":field, "含义":meaning} for field, meaning in QUANTIFICATION_FIELDS.items()]
+ENGLISH_FIELDS = {
+    "protein_name": "Protein assigned to this band.",
+    "sample_name": "Sample or biological replicate ID. Defaults to the lane number if unspecified.",
+    "group_name": "Experimental group. Inherits the lane’s group if unspecified on the band.",
+    "quantification_method": "Measurement region. Rectangle uses the band box. Mask uses the AI mask.",
+    "supporting_pixels": "Pixels above the signal threshold for intensity-based detection. May be blank.",
+    "measured_area": "Number of pixels measured, in px².",
+    "sample_inferred": "True indicates a sample ID inferred from lane order. False indicates a user-supplied ID.",
+    "image": "Image name displayed in the project.",
+    "channel": "Original channel used for quantification. Gray is grayscale. R, G and B are color channels.",
+    "polarity": "Signal polarity. Light refers to bright bands and dark refers to dark bands.",
+    "background_strategy": "Global estimates background across the image. Local uses the mean background surrounding the band.",
+    "background_algorithm": "Global background estimation algorithm. Rolling is rolling ball. Paraboloid is the sliding paraboloid approximation.",
+    "radius": "Background estimation radius in original image pixels.",
+    "mean_gray_value": "Mean raw pixel intensity in the measured region.",
+    "integrated_density": "Sum of raw pixel intensities in the measured region.",
+    "signal_integrated_density": "Sum of polarity-adjusted signal. For dark bands, signal equals the intensity ceiling minus raw intensity.",
+    "background_mean": "Mean polarity-adjusted background using the current correction strategy.",
+    "raw_background_mean": "Mean background expressed in the original intensity direction.",
+    "ctcf": "Signal integral minus the number of measured pixels times the mean signal background.",
+    "pixel_corrected_integrated_density": "Sum of measured pixel values after subtracting the estimated global background pixel by pixel.",
+    "corrected_integrated_density": "Corrected integral used for normalization. Global uses the pixel-corrected integral. Local uses CTCF.",
+    "corrected_mean_signal": "Background-corrected mean signal, equal to the corrected integral used divided by the number of measured pixels.",
+    "saturated_pixel_count": "Measured pixels at the digital limit. For dark bands, zero is checked. For bright bands, the intensity ceiling is checked.",
+    "saturation_percentage": "Percentage of measured pixels at the digital limit, from 0 to 100.",
+}
+
+
+def field_guide(language="zh-CN"):
+    columns = ("Field", "Meaning") if language == "en" else ("字段", "含义")
+    return [dict(zip(columns, (field, ENGLISH_FIELDS[field] if language == "en" else meaning)))
+            for field, meaning in QUANTIFICATION_FIELDS.items()]
 
 
 def xml(element):
@@ -139,6 +169,7 @@ def workbook(tables):
             columns, styles = {
                 "Quantification": (list(QUANTIFICATION_FIELDS), {"ctcf":"1"}),
                 "参数说明": (["字段", "含义"], {"含义":"2"}),
+                "Field guide": (["Field", "Meaning"], {"Meaning":"2"}),
             }[title]
             archive.writestr("xl/"+file, xml(sheet(rows, columns, styles)))
         SubElement(relationships, "Relationship", Id=f"rId{len(tables)+1}", Type=OFFICE+"/styles", Target="styles.xml")
@@ -150,7 +181,7 @@ def workbook(tables):
     return out.getvalue()
 
 
-def chart_significance(axes, inference, groups, prefix=""):
+def chart_significance(axes, inference, groups, prefix="", language="en"):
     effects = inference.get("effects",[])
     if not effects:
         return ""
@@ -169,7 +200,9 @@ def chart_significance(axes, inference, groups, prefix=""):
         axes.text((a+b)/2,y+step*0.22,marker,ha="center",va="bottom",fontsize=9)
     if pairs:
         axes.set_ylim(bottom,top+(min(6,len(pairs))+0.2)*step)
-    return " · ".join(f'{effect["name"]} p={effect["p"]:.3g}' for effect in effects)
+    names = {"组间差异":"Between-group difference", "组别":"Group", "因素 A":"Factor A", "因素 B":"Factor B"}
+    return " · ".join(f'{names.get(effect["name"],effect["name"]) if language=="en" else effect["name"]} p={effect["p"]:.3g}'
+                      for effect in effects)
 
 
 def chart_color(name, settings, palette_order):
@@ -213,22 +246,24 @@ def draw_group(axes, stats, group, position, width, settings, color, gid, offset
         axes.plot(position+0.24,group["mean"],"_",markersize=11,color="#1d3240",zorder=4)
 
 
-def draw_expression_axes(axes, stats, settings, family, palette_order):
+def draw_expression_axes(axes, stats, settings, family, palette_order, language):
     for i,group in enumerate(stats["groups"]):
         color = chart_color(group["group"],settings,palette_order)
         draw_group(axes,stats,group,i,.6,settings,color,f"group-{i+1}",0)
     axes.set_xticks(range(len(stats["groups"])), [f'{group["group"]}\n(n={group["n"]})' for group in stats["groups"]],
                     fontfamily=family)
     axes.set_xlim(-0.55, len(stats["groups"])-0.45)
-    significance = chart_significance(axes,stats.get("significance",{}),stats["groups"])
+    significance = chart_significance(axes,stats.get("significance",{}),stats["groups"],language=language)
     title = stats["target"]+" / "+stats["reference"]
     axes.set_title(title+("\n"+significance if significance else ""), fontfamily=family)
-    axes.set_ylabel("Fold change" if stats["fold"] else "Target / reference")
     key = settings.get("error","sd")
-    axes.set_xlabel("Biological replicates · "+({"sd":"mean ± SD","sem":"mean ± SEM"}.get(key,"mean")))
+    mean = "均值" if language=="zh-CN" else "mean"
+    replicates = "生物学重复" if language=="zh-CN" else "Biological replicates"
+    error = {"sd":" ± SD", "sem":" ± SEM"}.get(key, "")
+    axes.set_xlabel(f"{replicates} · {mean}{error}", fontfamily=family)
 
 
-def draw_grouped_axes(axes, panels, settings, family, palette_order):
+def draw_grouped_axes(axes, panels, settings, family, palette_order, language):
     step = .76 / len(palette_order)
     centers = {name:(index-(len(palette_order)-1)/2)*step for name,index in palette_order.items()}
     legends = [Line2D([],[],marker="o",linestyle="none",color=chart_color(name,settings,palette_order),label=name)
@@ -263,12 +298,12 @@ def draw_grouped_axes(axes, panels, settings, family, palette_order):
     axes.set_xticks(range(len(panels)),[panel["target"] for panel in panels],fontfamily=family)
     axes.set_xlim(-.55,len(panels)-.45)
     references = {panel["reference"] for panel in panels}
-    axes.set_title("Reference: "+next(iter(references)) if len(references)==1 else "Expression by target",fontfamily=family)
-    axes.set_ylabel("Fold change" if all(panel["fold"] for panel in panels) else "Target / reference")
-    axes.set_xlabel("")
+    reference = "内参：" if language=="zh-CN" else "Reference: "
+    title = "各目标蛋白表达量" if language=="zh-CN" else "Expression by target"
+    axes.set_title(reference+next(iter(references)) if len(references)==1 else title,fontfamily=family)
 
 
-def charts(stats, settings, kind):
+def charts(stats, settings, kind, language="en"):
     panels = stats.get("panels", [stats])
     panels = [panel for panel in panels if panel["groups"]]
     if not panels:
@@ -288,9 +323,11 @@ def charts(stats, settings, kind):
         figure = Figure(figsize=(width,4.2 if grouped else 4),layout="constrained")
         axes = figure.subplots()
         if grouped:
-            draw_grouped_axes(axes,panels,settings,family,palette_order)
+            draw_grouped_axes(axes,panels,settings,family,palette_order,language)
         else:
-            draw_expression_axes(axes,panels[0],settings,family,palette_order)
+            draw_expression_axes(axes,panels[0],settings,family,palette_order,language)
+        fold, ratio = ("相对对照组倍数", "目标／内参比值") if language=="zh-CN" else ("Fold change", "Target / reference")
+        axes.set_ylabel(fold if all(panel["fold"] for panel in panels) else ratio, fontfamily=family)
         axes.spines[["top","right"]].set_visible(False)
         axes.grid(axis="y",alpha=.17)
         buffer = BytesIO()

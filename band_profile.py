@@ -1,7 +1,9 @@
 """Propose rectangular ROIs from an intensity profile across a single band row."""
 
+from math import floor
+
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter, gaussian_filter1d, label
 from scipy.signal import find_peaks, peak_widths
 
 
@@ -230,3 +232,74 @@ def tighten_vertical_bounds(signal, bands, labels=None):
             first = min(first, int(np.searchsorted(np.cumsum(counts), tail, side="right")))
             last = max(last, height - int(np.searchsorted(np.cumsum(counts[::-1]), tail, side="right")))
         band.update(y=y + first, height=last - first)
+
+
+def band_signal_center(image, rect, *, dark=False):
+    """Find the intensity-weighted center of a supported peak near the seed box."""
+    x, y, w, h = (rect[key] for key in ("x", "y", "width", "height"))
+    height, width = image.shape
+    pad_x, pad_y = min(4, max(2, w//5)), min(4, max(2, h//4))
+    left, top = max(0, x-pad_x), max(0, y-pad_y)
+    patch = image[top:min(height, y+h+pad_y), left:min(width, x+w+pad_x)].astype(float)
+    if dark:
+        patch *= -1
+    if patch.size < 4:
+        return None
+    smoothed = gaussian_filter(patch, .65)
+    residual = patch - smoothed
+    noise = 1.4826 * np.median(np.abs(residual - np.median(residual)))
+    signal = smoothed - np.percentile(smoothed, 30)
+    seed = np.s_[y-top:y-top+h, x-left:x-left+w]
+    peak = float(signal[seed].max())
+    if peak < max(1., 5*noise):
+        return None
+    components, _ = label(signal >= max(.35*peak, 3*noise))
+    votes = np.bincount(components[seed].ravel(), weights=np.maximum(signal[seed], 0).ravel())
+    votes[0] = 0
+    if not votes.any():
+        return None
+    yy, xx = np.nonzero(components == votes.argmax())
+    if xx.size < 4 or (xx.min() == 0 and xx.max() == patch.shape[1]-1) or (
+        yy.min() == 0 and yy.max() == patch.shape[0]-1
+    ):
+        return None
+    weights = signal[yy, xx]
+    return {"x": left + .5 + float(np.average(xx, weights=weights)),
+            "y": top + .5 + float(np.average(yy, weights=weights))}
+
+
+def standardize_band_rectangles(bands, width, height, *, single_row, top=0):
+    """Apply the lower median size around each band's signal center when available."""
+    rows = [bands] if single_row else []
+    if not single_row:
+        for band in sorted(bands, key=lambda b: b["y"] + b["height"]/2):
+            if rows:
+                anchor = rows[-1][0]
+                distance = abs(band["y"]+band["height"]/2 - anchor["y"]-anchor["height"]/2)
+                if distance <= max(3, .75 * min(band["height"], anchor["height"])):
+                    rows[-1].append(band)
+                    continue
+            rows.append([band])
+
+    keys = ("x", "y", "width", "height")
+    originals = {id(band): tuple(band[key] for key in keys) for band in bands}
+    for row in rows:
+        ordered = sorted(row, key=lambda b: b["x"] + b["width"]/2)
+        if not ordered:
+            continue
+        by_area = sorted(ordered, key=lambda b: b["width"]*b["height"])
+        template = by_area[(len(by_area)-1)//2]
+        common_width, common_height = template["width"], template["height"]
+        rectangles = [originals[id(band)] for band in ordered]
+        for band, (x,y,w,h) in zip(ordered, rectangles):
+            center = band.get("signal_center") or {"x": x+w/2, "y": y+h/2}
+            start = max(0, min(width-common_width, floor(center["x"]-common_width/2+.5)))
+            upper = max(top, min(top+height-common_height, floor(center["y"]-common_height/2+.5)))
+            right, bottom = start+common_width, upper+common_height
+            clipped = start>x or upper>y or right<x+w or bottom<y+h
+            neighboring = any(start < ox+ow and ox < right and upper < oy+oh and oy < bottom
+                              for key, (ox, oy, ow, oh) in originals.items() if key!=id(band))
+            band.update(x=start, y=upper,
+                        width=common_width, height=common_height, standard_size=True,
+                        detected_rect=dict(zip(keys, originals[id(band)])), rectangle_review=clipped or neighboring)
+    return len(rows)

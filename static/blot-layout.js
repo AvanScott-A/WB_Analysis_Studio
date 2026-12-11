@@ -1,3 +1,4 @@
+import {t, tr, localize, displayImageName, onLanguageChange} from "./i18n.js";
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;")
     .replaceAll(">","&gt;").replaceAll('"',"&quot;");
@@ -44,8 +45,8 @@ function tellParent(type, payload={}) {
 
 function currentLayout() {
     return {
-        rows:rows.map(({key,protein,mass,crop,visible,divider,border,frameHeight,massY,angle,imageScale,gapBefore})=>
-            ({key,protein,mass,crop,visible,divider,border,frameHeight,massY,angle,imageScale,gapBefore})),
+        rows:rows.map(({key,protein,sourceProtein,mass,crop,visible,divider,border,frameHeight,massY,angle,imageScale,gapBefore})=>
+            ({key,protein,sourceProtein,mass,crop,visible,divider,border,frameHeight,massY,angle,imageScale,gapBefore})),
         groups:$("header-groups").value, counts:$("header-counts").value,manualHeader,conditions,typography,groupLine,massOptions,
         frameWidth,manualRowOrder,rowGap,
     };
@@ -255,13 +256,15 @@ function loadLayout(data) {
     sourceSignature=signature;
     manualRowOrder=layout.manualRowOrder===true;
     rows=(layout.rows || []).flatMap(saved=>{
-        if (!received.has(saved.key)) return [];
-        const source=received.get(saved.key);
-        received.delete(saved.key);
-        return [configureRotation({...source,...saved,crop:{...saved.crop}})];
+        const source=received.get(saved.key) || [...received.values()].find(row=>row.legacyKey===saved.key);
+        if (!source) return [];
+        received.delete(source.key);
+        const protein=saved.sourceProtein===undefined ? source.protein || saved.protein
+            : saved.sourceProtein===source.protein ? saved.protein : source.protein;
+        return [configureRotation({...source,...saved,key:source.key,sourceProtein:source.protein,protein,crop:{...saved.crop}})];
     });
     const added=[...received.values()].map(row=>encloseRotatedBands(configureRotation({
-        ...row,crop:{...row.crop},mass:"",visible:true,divider:false,massY:0,
+        ...row,sourceProtein:row.protein,crop:{...row.crop},mass:"",visible:true,divider:false,massY:0,
     })));
     const reference=(manualRowOrder ? rows[0] : [...rows,...added].find(row=>!isLoadingControl(row))) || rows[0] || added[0];
     centerAlignedRows(reference,added);
@@ -325,16 +328,16 @@ function refreshLayout() {
 
 function renderControls() {
     const openDetails=new Set(Array.from(document.querySelectorAll(".blot-controls details[open]"),detail=>detail.dataset.detailsKey));
-    $("group-font").innerHTML=fontEditor("group","组标题字体","group",openDetails);
-    $("protein-fonts").innerHTML=fontEditor("protein","蛋白标签字体","shared",openDetails)
-        +fontEditor("mass","分子量字体","shared",openDetails);
-    $("condition-rows").innerHTML=conditions.map((row,i)=>`<div class="blot-condition" data-condition="${i}">
+    $("group-font").innerHTML=fontEditor("group",t("组标题字体"),"group",openDetails);
+    $("protein-fonts").innerHTML=fontEditor("protein",t("蛋白标签字体"),"shared",openDetails)
+        +fontEditor("mass",t("分子量字体"),"shared",openDetails);
+    $("condition-rows").innerHTML=conditions.map((row,i)=>tr`<div class="blot-condition" data-condition="${i}">
         <label class="field">名称<input data-field="name" value="${esc(row.name)}" placeholder="LPS"></label>
         <label class="field">每列标记<input data-field="marks" value="${esc(row.marks)}" placeholder="−, +, −, +"></label>
         <button class="compact" type="button" data-condition-delete="${i}" aria-label="删除处理条件">×</button>
         <div class="blot-condition-options blot-pair">
-            ${fontEditor("condition","名称字体",i,openDetails,row,"nameSize")}
-            ${fontEditor("conditionMark","标记字体",i,openDetails,row,"markSize")}
+            ${fontEditor("condition",t("名称字体"),i,openDetails,row,"nameSize")}
+            ${fontEditor("conditionMark",t("标记字体"),i,openDetails,row,"markSize")}
         </div>
         <div class="blot-condition-options">
             <label class="field">标记间距调整 (px)<input data-field="markSpacing" type="number" min="-120" max="200"
@@ -342,7 +345,7 @@ function renderControls() {
         </div>
     </div>`).join("");
     const rowControls=$("layout-rows");
-    rowControls.innerHTML=rows.map((row,i)=>`<article class="blot-row" data-row="${i}">
+    rowControls.innerHTML=rows.map((row,i)=>tr`<article class="blot-row" data-row="${i}">
         <div class="row small-actions">
             <button type="button" data-move="-1" ${i===0 ? "disabled" : ""} aria-label="上移 ${esc(row.protein)}">↑ 上移</button>
             <button type="button" data-move="1" ${i===rows.length-1 ? "disabled" : ""} aria-label="下移 ${esc(row.protein)}">↓ 下移</button>
@@ -354,7 +357,7 @@ function renderControls() {
         <details class="blot-fold" data-details-key="row:${esc(row.key)}" ${openDetails.has("row:"+row.key) ? "open" : ""}>
             <summary>更多条带设置</summary>
             <div class="blot-fold-body">
-                <span class="subtle">${esc(row.name)} · ${esc(row.kind)}</span>
+                <span class="subtle">${esc(displayImageName(row.name))} · ${esc(t(row.kind))}</span>
                 <label class="field">与上一行间距 (px)<input data-field="gapBefore" type="number" min="0" max="200"
                     value="${esc(row.gapBefore)}" placeholder="${rowGap}" title="留空沿用组图间距。此排为首排时不应用。"></label>
                 <div class="row small-actions">
@@ -364,7 +367,7 @@ function renderControls() {
                 <details data-details-key="crop:${esc(row.key)}" ${openDetails.has("crop:"+row.key) ? "open" : ""}>
                     <summary>裁剪坐标（原图像素）</summary>
                     <div class="fields">
-                        ${[["x","左"],["y","上"],["width","宽"],["height","高"]].map(([key,label])=>
+                        ${[["x",t("左")],["y",t("上")],["width",t("宽")],["height",t("高")]].map(([key,label])=>
                             `<label class="field">${label}<input type="number" step="any"
                                 data-crop="${key}" value="${Math.round(row.crop[key]*100)/100}"></label>`).join("")}
                     </div>
@@ -377,14 +380,14 @@ function renderControls() {
 function fontEditor(kind,label,key,openDetails,row,sizeField) {
     const style=fontStyle(kind,row), detailsKey=kind+":"+key;
     const families=[...new Set(["Arial","Calibri","Times New Roman","Microsoft YaHei","SimSun",style.family])];
-    return `<details class="blot-fold" data-font-kind="${kind}" data-details-key="${esc(detailsKey)}" ${openDetails.has(detailsKey) ? "open" : ""}>
+    return tr`<details class="blot-fold" data-font-kind="${kind}" data-details-key="${esc(detailsKey)}" ${openDetails.has(detailsKey) ? "open" : ""}>
         <summary>${label}</summary>
         <div class="blot-fold-body">
             <div class="blot-font-fields">
             <label class="field">字体<select data-font-property="family">${families.map(family=>
                 `<option ${family===style.family ? "selected" : ""}>${esc(family)}</option>`).join("")}</select></label>
             <label class="field">字号 (px)<input type="number" min="8" max="72"
-                ${sizeField ? `data-field="${sizeField}" value="${esc(row[sizeField])}" placeholder="${style.size}" title="留空使用默认字号"`
+                ${sizeField ? tr`data-field="${sizeField}" value="${esc(row[sizeField])}" placeholder="${style.size}" title="留空使用默认字号"`
                     : `data-font-property="size" value="${style.size}"`}></label>
             </div>
             <div class="row small-actions">
@@ -492,10 +495,10 @@ async function renderFigure() {
     if (!selected.length) {
         surface.hidden=true;
         figure=null;
-        status.textContent=rows.length ? "请至少勾选一条蛋白条带。" : "请先在原工作台框选 AI 区域或绘制条带，再点击「同步工作台」。";
+        status.textContent=rows.length ? t("请至少勾选一条蛋白条带。") : t("请先在原工作台框选 AI 区域或绘制条带，再点击「同步工作台」。");
         return;
     }
-    status.textContent="正在生成排版预览…";
+    status.textContent=t("正在生成排版预览…");
     let images;
     try {
         images=await Promise.all(selected.map(row=>imageFor(row.url)));
@@ -503,7 +506,7 @@ async function renderFigure() {
         if (version!==renderVersion) return;
         surface.hidden=true;
         figure=null;
-        status.textContent="无法读取原图。请保持原工作台打开，再点击「同步工作台」。";
+        status.textContent=t("无法读取原图。请保持原工作台打开，再点击「同步工作台」。");
         return;
     }
     if (version!==renderVersion) return;
@@ -632,12 +635,12 @@ async function renderFigure() {
     $("fit-blot-view").disabled=false;
     $("copy-layout-image").disabled=false;
     syncPowerPointButtons();
-    const messages=[`${selected.length} 条裁剪区域`];
-    if (clippedBands) messages.push("部分条带超出边框");
-    if (centers.some(x=>x<labelWidth || x>frameRight)) messages.push("部分泳道位于统一边框外");
-    if ($("header-groups").value.trim() && !validGroups) messages.push("组标题与泳道数不匹配，暂未绘制组标题");
-    if (validGroups && groupLaneCount!==included.length) messages.push("表头列数与首排记录不同，已等距放置");
-    if (conditionCount>columnCount) messages.push("处理条件标记数超过表头列数");
+    const messages=[tr`${selected.length} 条裁剪区域`];
+    if (clippedBands) messages.push(t("部分条带超出边框"));
+    if (centers.some(x=>x<labelWidth || x>frameRight)) messages.push(t("部分泳道位于统一边框外"));
+    if ($("header-groups").value.trim() && !validGroups) messages.push(t("组标题与泳道数不匹配，暂未绘制组标题"));
+    if (validGroups && groupLaneCount!==included.length) messages.push(t("表头列数与首排记录不同，已等距放置"));
+    if (conditionCount>columnCount) messages.push(t("处理条件标记数超过表头列数"));
     status.textContent=messages.join(" · ");
 }
 
@@ -715,10 +718,10 @@ function syncLineSettings() {
     if (!borders.length) return;
     const styles=borders.map(row=>borderStyle(row.border));
     const common=field=>styles.every(style=>style[field]===styles[0][field]) ? styles[0][field] : "";
-    $("line-title").textContent=borders.length>1 ? `条带边框 · ${borders.length} 个已选`
-        : "条带边框 · "+borders[0].protein;
+    $("line-title").textContent=borders.length>1 ? tr`条带边框 · ${borders.length} 个已选`
+        : t("条带边框 · ")+borders[0].protein;
     $("line-width").value=common("width");
-    $("line-width").placeholder="多种粗细";
+    $("line-width").placeholder=t("多种粗细");
     $("line-pattern").value=common("pattern");
 }
 
@@ -726,7 +729,7 @@ function syncRotation() {
     const row=selection?.type==="image" && selectedRow();
     $("rotation-settings").hidden=!row;
     if (!row) return;
-    $("rotation-title").textContent="条带旋转与缩放 · "+row.protein;
+    $("rotation-title").textContent=t("条带旋转与缩放 · ")+row.protein;
     $("rotation-angle").value=row.angle;
     $("rotation-slider").value=row.angle;
     $("image-scale").value=row.imageScale ?? 100;
@@ -782,11 +785,11 @@ function choose(next,keepFrames=false) {
     }
     positionPreview();
     if (selection?.type==="image") {
-        $("layout-status").textContent="拖动图像调整裁剪，方向键微调 1 px，Shift + 方向键微调 10 px。";
+        $("layout-status").textContent=t("拖动图像调整裁剪，方向键微调 1 px，Shift + 方向键微调 10 px。");
     } else if (selection?.type==="border" && isHorizontal(selection.side)) {
-        $("layout-status").textContent="拖动左边或右边，统一调整所有条带框的宽度。";
+        $("layout-status").textContent=t("拖动左边或右边，统一调整所有条带框的宽度。");
     } else if (selectedFrames.size) {
-        $("layout-status").textContent=`已选 ${selectedFrames.size} 个条带框，拖动任一选中框的上边或下边可调整高度。`;
+        $("layout-status").textContent=tr`已选 ${selectedFrames.size} 个条带框，拖动任一选中框的上边或下边可调整高度。`;
     }
 }
 
@@ -1202,7 +1205,7 @@ async function exportPowerPoint(copy) {
     const status=$("layout-status");
     powerpointBusy=true;
     syncPowerPointButtons();
-    status.textContent="正在生成可编辑的 PowerPoint 对象…";
+    status.textContent=t("正在生成可编辑的 PowerPoint 对象…");
     try {
         const pictureBounds=[];
         for (const [i,strip] of images.entries()) {
@@ -1222,7 +1225,7 @@ async function exportPowerPoint(copy) {
             ctx.translate(-picture.x,-picture.y);
             drawStripImage(ctx,strip);
             const png=await new Promise(resolve=>tile.toBlob(resolve,"image/png"));
-            if (!png) throw new Error("无法生成条带图片。");
+            if (!png) throw new Error(t("无法生成条带图片。"));
             form.set("strip"+i,png,"strip.png");
         }
         const editableObjects=objects.map(obj=>obj.kind==="image" ? {...obj,picture:pictureBounds[obj.index]} : obj);
@@ -1232,7 +1235,7 @@ async function exportPowerPoint(copy) {
         });
         if (!response.ok) {
             const result=await response.json();
-            throw new Error(result.error || "生成 PowerPoint 失败。");
+            throw new Error(result.error || t("生成 PowerPoint 失败。"));
         }
         if (!copy) {
             const url=URL.createObjectURL(await response.blob()), link=document.createElement("a");
@@ -1241,10 +1244,10 @@ async function exportPowerPoint(copy) {
             link.click();
             setTimeout(()=>URL.revokeObjectURL(url),1000);
         }
-        status.textContent=copy ? "已复制可编辑对象，可在目标 PowerPoint 幻灯片中按 Ctrl+V。"
-            : "已生成可编辑的 PowerPoint 文件。";
+        status.textContent=copy ? t("已复制可编辑对象，可在目标 PowerPoint 幻灯片中按 Ctrl+V。")
+            : t("已生成可编辑的 PowerPoint 文件。");
     } catch (error) {
-        status.textContent=error.message;
+        status.textContent=localize(error.message);
     } finally {
         powerpointBusy=false;
         syncPowerPointButtons($("export-layout").disabled);
@@ -1258,12 +1261,12 @@ $("copy-layout-image").onclick=async ()=>{
     try {
         const png=new Promise((resolve,reject)=>canvas.toBlob(blob=>{
             if (blob) resolve(blob);
-            else reject(new Error("PNG 生成失败。"));
+            else reject(new Error(t("PNG 生成失败。")));
         },"image/png"));
         await navigator.clipboard.write([new ClipboardItem({"image/png":png})]);
-        status.textContent="已复制整张组图（PNG）。";
+        status.textContent=t("已复制整张组图（PNG）。");
     } catch {
-        status.textContent="浏览器无法写入图片剪贴板。可点击「导出 PNG」保存组图。";
+        status.textContent=t("浏览器无法写入图片剪贴板。可点击「导出 PNG」保存组图。");
     }
 };
 $("export-layout").onclick=()=>canvas.toBlob(blob=>{
@@ -1280,4 +1283,8 @@ window.addEventListener("message",event=>{
     }
 });
 if (window.opener) tellParent("wb-blot-layout-request");
-else $("layout-status").textContent="请从工作台的「条带排版」按钮打开此窗口。";
+else $("layout-status").textContent=t("请从工作台的「条带排版」按钮打开此窗口。");
+onLanguageChange(()=>{
+    if (window.opener || rows.length) refreshLayout();
+    else $("layout-status").textContent=t("请从工作台的「条带排版」按钮打开此窗口。");
+});

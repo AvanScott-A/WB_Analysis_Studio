@@ -4,6 +4,18 @@ export const within = (r, p) => r.x >= p.x && r.y >= p.y &&
 export const overlap = (a,b) => a.x < b.x+b.width && b.x < a.x+a.width &&
     a.y < b.y+b.height && b.y < a.y+a.height;
 export const leftToRight = (a,b) => (2*a.x+a.width)-(2*b.x+b.width) || (2*a.y+a.height)-(2*b.y+b.height);
+
+export function bandRows(bands) {
+    const groups=new Map();
+    for (const band of bands) {
+        const id=band.manual_row_id || "";
+        if (!groups.has(id)) groups.set(id,[]);
+        groups.get(id).push(band);
+    }
+    const rows=[...groups].map(([id,members])=>({id,bands:members.sort(leftToRight),
+        top:Math.min(...members.map(band=>2*band.y+band.height))}));
+    return rows.sort((a,b)=>a.top-b.top || leftToRight(a.bands[0],b.bands[0]));
+}
 const limit = (value,min,max) => Math.min(max,Math.max(min,Math.round(value)));
 
 export function splitLanes(rect, count, minWidth=1) {
@@ -37,6 +49,10 @@ export function fitBox(rect, boundary) {
     const height = limit(rect.height,1,boundary.height);
     return {x:limit(rect.x,boundary.x,boundary.x+boundary.width-width),
         y:limit(rect.y,boundary.y,boundary.y+boundary.height-height),width,height};
+}
+
+export function centeredBox(anchor, width, height, boundary) {
+    return fitBox({x:anchor.x+(anchor.width-width)/2,y:anchor.y+(anchor.height-height)/2,width,height},boundary);
 }
 
 export function dragBox(rect, dx, dy, edge, boundary) {
