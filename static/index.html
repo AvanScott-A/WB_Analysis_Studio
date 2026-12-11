@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WB Analysis Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link href="/static/style.css" rel="stylesheet">
+  <script type="module" src="/static/studio.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>WB Analysis Studio</strong><small>Western blot 定量工作台</small></div></div>
+    <div class="project-actions">
+      <label class="button" for="open-file">打开项目</label><input hidden id="open-file" type="file" accept=".wbproj">
+      <button id="save" class="primary">保存项目</button>
+    </div>
+  </header>
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="panel images-panel">
+        <div class="panel-title"><h2>图像</h2><label class="button compact" for="import-file">＋ 导入</label></div>
+        <input hidden id="import-file" type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg">
+        <div id="images" class="item-list"></div>
+        <div class="resize-handle resize-height" data-resize="images" role="separator" aria-label="调整图像列表高度" aria-orientation="horizontal" tabindex="0"></div>
+      </section>
+      <section class="panel roi-panel">
+        <div class="panel-title"><h2>条带（蛋白）名称与分组</h2></div>
+        <div class="sample-workflow">
+          <label class="field">本排蛋白名<input id="row-protein-name" readonly title="默认使用图像名称"></label>
+          <label class="field" id="row-protein-override-field" hidden>单排蛋白名<input id="row-protein-override" list="protein-options" placeholder="留空使用图像名"></label>
+          <button type="button" class="compact" id="edit-row-protein">单独设置一排蛋白名</button>
+          <label class="field">样品 ID（按泳道从左到右）
+            <textarea id="lane-sample-names" rows="2" placeholder="例如 S01, S02, S03"></textarea>
+          </label>
+          <div class="sample-heading"><h3>分组与样品数</h3><button type="button" id="add-lane-group" class="compact" title="添加分组并从左到右重新均分当前图像的样品">＋ 分组</button></div>
+          <div id="sample-group-list"></div>
+          <div id="sample-lane-summary" class="subtle"></div>
+        </div>
+        <div id="roi-tree" class="item-list"></div>
+        <div class="resize-handle resize-height" data-resize="roi-tree" role="separator" aria-label="调整样品列表高度" aria-orientation="horizontal" tabindex="0"></div>
+      </section>
+    </aside>
+    <div class="resize-handle resize-width" data-resize="left" role="separator" aria-label="调整左侧面板宽度" aria-orientation="vertical" tabindex="0"></div>
+    <section class="central">
+      <section class="panel viewer">
+        <div class="panel-title"><div><h2>图像工作区</h2><div id="image-info" class="subtle">导入单页 TIFF、PNG 或 JPEG</div></div><span id="roi-status" class="tag">无图像</span></div>
+        <div class="toolbar">
+          <button id="open-blot-layout" type="button" title="在新窗口中整理和裁剪项目中的条带">条带排版 ↗</button>
+          <div class="button-group"><button id="mode-select" title="选择和编辑（V）。从空白处拖框多选，按住 Shift 可追加框选。">选择</button><button id="mode-manual" title="手动画出条带，每个框对应一个样品（L）">手动画条带</button><button id="mode-region" title="框选同一排条带，松开后立即识别，R">框选 AI 区域</button></div>
+          <div class="button-group"><button id="undo" aria-label="撤销" title="撤销 Ctrl+Z">↶</button><button id="redo" aria-label="恢复" title="恢复 Ctrl+Y">↷</button></div>
+          <div class="button-group"><button id="zoom-out" aria-label="缩小">−</button><button id="fit">适合窗口</button><button id="zoom-in" aria-label="放大">＋</button></div>
+        </div>
+        <div id="manual-roi-settings" class="manual-roi-settings" hidden>
+          <label for="manual-draw-type">绘制内容</label>
+          <select id="manual-draw-type">
+            <option value="nested">条带（单框）</option>
+            <option value="lane">仅画泳道</option>
+            <option value="band">给已有泳道添加条带</option>
+          </select>
+          <label id="manual-lane-settings" for="manual-lane-count"><span id="manual-count-label">条带数</span>
+            <input id="manual-lane-count" type="number" min="1" max="100" step="1" value="1" required>
+          </label>
+          <span id="manual-roi-help"></span>
+        </div>
+        <div id="stage" class="stage">
+          <svg id="viewport" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" aria-label="Western blot 图像及可编辑矩形">
+            <defs><clipPath id="compare-clip"><rect id="compare-rect"></rect></clipPath></defs>
+            <g id="scene"><image id="raster"></image><image id="comparison" clip-path="url(#compare-clip)"></image><line id="compare-edge"></line><g id="masks"></g><g id="overlays"></g></g>
+          </svg>
+          <div id="empty-view" class="empty-view">
+            <svg aria-hidden="true" viewBox="0 0 58 58"><rect x="7" y="12" width="44" height="34" rx="6" fill="none" stroke="currentColor"/><path d="M16 22h11m7 0h9M16 29h7m9 0h11M20 36h8m7 0h5" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+            <h2>打开一张 Western blot 图像</h2>
+            <p>以原始像素坐标标注泳道和条带</p>
+            <div><label class="button primary" for="import-file">导入图像</label><button id="demo">打开模拟示例</button></div>
+          </div>
+        </div>
+        <div class="resize-handle resize-height" data-resize="stage" role="separator" aria-label="调整图像工作区高度" aria-orientation="horizontal" tabindex="0"></div>
+        <div class="viewer-footer">
+          <label><input id="show-lanes" type="checkbox"><i class="lane-dot"></i>显示独立泳道框</label>
+          <label><input id="show-bands" type="checkbox" checked><i class="band-dot"></i>条带</label>
+          <label><input id="show-mask" type="checkbox">AI Mask</label>
+          <label class="mask-adjust" title="按原图像素同时缩小或扩大所选条带的 Mask。「AI Mask」定量使用此值。">
+            <input id="mask-radius" type="range" min="-20" max="20" value="0" aria-label="所选条带 AI Mask 调整范围" aria-describedby="mask-adjustment-hint" disabled>
+            <output id="mask-radius-value" for="mask-radius">0 px</output>
+          </label>
+          <span id="mask-adjustment-hint" class="subtle" hidden></span>
+          <span id="zoom-label">—</span>
+        </div>
+        <div id="live-quantification" class="live-quantification" hidden></div>
+      </section>
+      <section class="panel results">
+        <div class="tabs" role="tablist" aria-label="分析结果">
+          <button role="tab" aria-selected="true" data-tab="table">定量表</button>
+          <button role="tab" aria-selected="false" data-tab="plot">表达图</button>
+          <button role="tab" aria-selected="false" data-tab="history">编辑记录</button>
+        </div>
+        <p id="table-update-status" class="result-note" role="status" hidden></p>
+        <div id="table" class="tab-view"></div>
+        <div id="plot" class="tab-view plot-view" hidden>
+          <p id="plot-update-status" class="result-note" role="status" hidden></p>
+          <div class="plot-controls">
+            <div class="plot-fields">
+              <label class="field">显示方式<select id="plot-mode" data-norm="plot_mode"><option value="single">单个目标蛋白</option><option value="multiple">多个目标蛋白合图</option></select></label>
+              <label class="field">表达图目标<select id="plot-target-protein" data-norm="target"><option value="">自动</option></select></label>
+              <label class="field">内参蛋白<select id="plot-reference-protein" data-norm="reference"><option value="">自动</option></select></label>
+              <label class="field">图形形式<select id="plot-type" data-norm="chart_type"><option value="points">散点图</option><option value="bars">柱状图＋散点</option><option value="box">箱线图＋散点</option></select></label>
+              <label class="field">误差棒<select id="plot-error" data-norm="error"><option value="sd">Mean ± SD</option><option value="sem">Mean ± SEM</option><option value="none">无误差棒</option></select></label>
+              <label class="field">统计检验<select id="plot-test" data-norm="test"><option value="none">不做检验</option>
+                <option value="welch" selected>Welch t 检验（未配对）</option><option value="one_way">单因素 ANOVA</option><option value="two_way">双因素 ANOVA</option></select></label>
+            </div>
+            <fieldset id="plot-multiple-targets" hidden><legend>目标蛋白</legend><div id="plot-target-checklist"></div></fieldset>
+            <div id="plot-factor-settings" hidden>
+              <div class="fields">
+                <label class="field">因素 A 名称<input data-norm="factor_a_name" placeholder="例如 基因型"></label>
+                <label class="field">因素 B 名称<input data-norm="factor_b_name" placeholder="例如 处理"></label>
+              </div>
+              <div id="plot-factor-levels"></div>
+            </div>
+            <div class="plot-color-bar" id="plot-color-bar" hidden>
+              <span>分组颜色</span><div id="plot-colors"></div><button id="reset-plot-colors" class="compact" type="button">恢复默认</button>
+            </div>
+          </div>
+          <div id="plot-body"></div>
+        </div>
+        <div id="history" class="tab-view" hidden></div>
+        <div class="resize-handle resize-height" data-resize="results" role="separator" aria-label="调整结果区高度" aria-orientation="horizontal" tabindex="0"></div>
+      </section>
+    </section>
+    <div class="resize-handle resize-width" data-resize="right" role="separator" aria-label="调整右侧面板宽度" aria-orientation="vertical" tabindex="0"></div>
+    <aside class="inspector">
+      <section class="panel">
+        <div class="panel-title"><h2>识别与编辑</h2><span id="model-status" class="subtle"></span></div>
+        <div class="panel-body">
+          <div class="row"><button id="detect" class="primary">重新识别区域</button><button id="detect-lane" title="将所选泳道设为 AI 检测区域">使用选中泳道</button></div>
+          <p id="detect-region-info" class="subtle region-info"></p>
+          <label class="field">识别方式<select id="detect-method"><option value="hybrid">单排自动识别</option><option value="gelgenie">仅 GelGenie 分割</option><option value="profile">仅原图强度补检</option></select></label>
+          <p id="profile-help" class="subtle region-info">框住同一蛋白的一排条带。松手后自动定位行高并识别。</p>
+          <div class="row small-actions"><button id="clear-region">清除检测框</button></div>
+          <label class="check"><input id="replace-region" type="checkbox"> 更新与候选重叠的框内未锁定条带</label>
+          <label class="field">最小分割区域 (px²)<input id="minimum" type="number" min="10" max="1000" step="1" value="150"></label>
+          <label class="field minimum-slider">拖动调整最小分割区域
+            <input id="minimum-slider" type="range" min="10" max="1000" step="1" value="150">
+            <span class="slider-endpoints" aria-hidden="true"><span>10 px²</span><span>1000 px²</span></span>
+          </label>
+          <div class="row small-actions"><button id="copy">复制</button><button id="split">拆分</button><button id="merge">合并</button><button id="remove">删除</button><button id="clear">清空</button></div>
+          <label class="check"><input id="constrain" type="checkbox" checked> 限制条带位于父泳道内</label>
+          <div id="selection"></div>
+          <button id="confirm-roi" class="confirm">确认 ROI 并定量</button>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-title"><h2>图像与背景</h2></div>
+        <div class="panel-body">
+          <div class="fields">
+            <label class="field">定量通道<select data-setting="channel" id="channel"></select></label>
+            <label class="field">信号极性<select data-setting="polarity"><option value="dark">暗条带</option><option value="light">亮条带</option></select></label>
+          </div>
+          <details class="background-details">
+            <summary>更多背景与预览设置</summary>
+            <div class="background-fields">
+          <div class="fields">
+            <label class="field">强度上限<input data-setting="ceiling" type="number" min="1" placeholder="按原始位深"></label>
+            <label class="field">半径 (px)<input data-setting="radius" type="number" min="1" max="150" value="50"></label>
+            <label class="field">背景估计<select data-setting="algorithm"><option value="rolling">Rolling Ball</option><option value="paraboloid">滑动抛物线（近似）</option></select></label>
+            <label class="field">定量校正<select data-setting="correction"><option value="global">全局像素校正</option><option value="local">局部背景 CTCF</option></select></label>
+          </div>
+          <label class="field">预览<select id="preview-mode"><option value="original">原始图像</option><option value="background">背景估计图</option><option value="corrected">背景校正图</option><option value="compare">原始 / 校正并排对照</option></select></label>
+          <div class="fields"><label class="field">显示低百分位<input id="display-low" type="number" min="0" max="99" step=".1" value="0"></label><label class="field">显示高百分位<input id="display-high" type="number" min="1" max="100" step=".1" value="100"></label></div>
+          <div class="display-options"><label><input id="display-invert" type="checkbox"> 反相</label><label><input id="display-rgb" type="checkbox"> RGB 合成预览</label></div>
+            </div>
+          </details>
+        </div>
+      </section>
+      <details class="panel" open>
+        <summary>归一化与导出</summary>
+        <div class="panel-body">
+          <div class="fields">
+            <label class="field">对照组<input data-norm="control" list="group-options" placeholder="输入组名"></label>
+            <label class="field">实验组<input data-norm="experimental" list="group-options" placeholder="留空显示全部"></label>
+          </div>
+          <label class="check"><input type="checkbox" data-norm="cross_image"> 跨图像配对内参</label>
+          <label class="check" title="自动编号按两张图从左到右的泳道位置匹配，要求样品上样顺序一致。">
+            <input type="checkbox" data-norm="cross_image_position" checked> 自动编号按相同泳道位置配对
+          </label>
+          <datalist id="protein-options"><option>GAPDH</option><option>β-actin</option><option>Total Protein</option></datalist>
+          <datalist id="group-options"></datalist>
+          <div class="row small-actions export-actions"><button data-export="csv">CSV</button><button data-export="xlsx">Excel</button><button data-export="fields" title="下载 CSV 定量字段的中文说明">参数说明 CSV</button><button data-export="svg">SVG</button><button data-export="png">PNG</button><button data-export="pdf">PDF</button></div>
+        </div>
+      </details>
+    </aside>
+  </main>
+  <footer>
+    <div class="statusbar"><span id="status" role="status">就绪</span><span>滚轮缩放 · 空格拖动 · Shift 多选</span></div>
+    <div class="studio-credits">
+      <p class="studio-signature">开发署名 <strong>Avan Scott</strong></p>
+      <div>
+        <p><strong>开源项目与组件</strong> GelGenie Universal（条带分割模型）、ONNX Runtime（推理）、NumPy、SciPy、scikit-image（图像分析与定量）、Pillow、tifffile、imagecodecs（图像读写）、Matplotlib（绘图）、Flask（Web 服务）</p>
+        <p><strong>参考与集成</strong> ImageJ（背景扣除工作流）、Bizard（表达图样式）；可与 GraphPad Prism、Microsoft PowerPoint 联动，轻量桌面版使用 Microsoft WebView2。</p>
+      </div>
+    </div>
+  </footer>
+  <dialog id="choice-dialog"><form method="dialog"><h2 id="choice-title"></h2><p id="choice-text"></p><div id="choice-options"></div><div class="row dialog-footer"><button value="">取消</button><button value="ok" class="primary">确认</button></div></form></dialog>
+  <dialog id="image-name-dialog"><form method="dialog"><h2>重命名图像</h2>
+    <label class="field">图像名称<input id="image-new-name" maxlength="240" required autofocus></label>
+    <div class="row dialog-footer"><button value="" formnovalidate>取消</button><button value="ok" class="primary">保存名称</button></div>
+  </form></dialog>
+  <input id="prism-template" type="file" accept=".pzfx" hidden>
+  <dialog id="prism-dialog"><form method="dialog"><h2>连接 GraphPad Prism</h2>
+    <p>选择包含 Prism 主程序的文件夹。Studio 会记住此目录。</p>
+    <label class="field">安装目录<input id="prism-directory" maxlength="2048" required autofocus></label>
+    <p id="prism-dialog-message" aria-live="polite"></p>
+    <div class="row dialog-footer"><button type="button" id="prism-browse">浏览…</button>
+      <button value="" formnovalidate>取消</button><button value="ok" class="primary">连接并打开</button></div>
+  </form></dialog>
+</body>
+</html>

@@ -1,0 +1,15 @@
+/.venv/
+/runtime/
+/release/
+/build/
+/dist/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.exe
+*.nupkg
+*.onnx
+*.onnx.download
+*.wbproj
+.env
+.env.*
