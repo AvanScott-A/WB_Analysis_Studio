@@ -1,0 +1,20 @@
+WB Analysis Studio
+Copyright 2026 Avan Scott
+
+Studio's original code is licensed under Apache-2.0. Identified third-party
+components retain their own copyright notices and license terms.
+
+GelGenie Universal Dec 2023 ONNX model
+Copyright 2024 University of Edinburgh (GelGenie upstream notice).
+Model license: Apache-2.0, as declared by the model publisher.
+Source: https://huggingface.co/mattaq/GelGenie-Universal-Dec-2023
+Model file: onnx_checkpoints/unet_dec_21_epoch_579.onnx
+SHA-256: 10ea972a40625f03b5a2987e1a98b532c6d4ded1daae32f1eb91aa24db8d9c48
+
+Desktop distribution
+GelGenie's license is provided at vendor/GelGenie/LICENSE.
+See requirements.txt for direct Python dependencies. Redistributed Python
+packages and Microsoft WebView2 components retain their upstream terms.
+GraphPad Prism and Microsoft PowerPoint are separately installed applications.
+The GraphPad-generated template data in models/prism-10-empty-tables.xml
+is excluded from the Studio license grant.

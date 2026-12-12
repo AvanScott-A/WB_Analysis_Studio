@@ -56,3 +56,7 @@ py -3.13 -m venv .venv
 - **Bizard** 提供展示独立重复数据点的可视化参考。[Beeswarm Plot 示例](https://openbiox.github.io/Bizard/Distribution/Beeswarm.html)
 
 完整 Python 依赖见 [requirements.txt](requirements.txt)，打包与发布步骤见[维护说明](docs/PUBLISH.md)。
+
+## 许可证
+
+WB Analysis Studio 原创代码采用 [Apache License 2.0](LICENSE)。第三方组件保留各自的许可条款和版权声明，详见 [NOTICE](NOTICE)。

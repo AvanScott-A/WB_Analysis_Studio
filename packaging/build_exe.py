@@ -18,7 +18,7 @@ APP_FILES = (
     "app.py", "band_profile.py", "blot_powerpoint.py", "blot_powerpoint.ps1",
     "exports.py", "expression_tests.py", "gelgenie.py",
     "imaging.py", "mask_adjustment.py", "prism_bridge.py", "quant.py", "README_CN.md",
-    "vendor/GelGenie/LICENSE",
+    "LICENSE", "NOTICE", "vendor/GelGenie/LICENSE",
 )
 
 
